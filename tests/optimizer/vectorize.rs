@@ -252,22 +252,10 @@ fn reference_vector_frontier_winner(
     candidates: &[calckernel::VectorizationCandidate],
     exact_trip: Option<u32>,
 ) -> (u16, u8) {
-    let maximum_width = candidates
-        .iter()
-        .map(|candidate| u32::from(candidate.vf) * u32::from(candidate.uf))
-        .max()
-        .expect("non-empty vector frontier")
-        .clamp(1, 64);
-    let scenarios = if let Some(iterations) = exact_trip {
-        vec![iterations]
-    } else {
-        let threshold = candidates
-            .iter()
-            .map(|candidate| candidate.minimum_trip)
-            .min()
-            .expect("non-empty vector frontier");
-        (threshold.saturating_sub(1)..=threshold.saturating_add(maximum_width - 1)).collect()
-    };
+    let scenarios = exact_trip.map_or_else(
+        || super::vector_profitability::unknown_native_scenarios(candidates),
+        |iterations| vec![iterations],
+    );
     reference_vector_frontier_winner_for_scenarios(state, candidates, exact_trip, &scenarios)
 }
 
@@ -865,7 +853,10 @@ fn x86_single_map_loop_should_follow_bounded_profitability_without_padding_the_m
         MAP,
         native_profile_with_triple(KirConsumer::NativeLibrary, 4, "x86_64-unknown-linux-gnu"),
     );
-    let candidates = discover_vectorization_candidates(&pre).candidates;
+    // O3 simplifies the loop state before vectorization. Scoring an O2 trial
+    // here can reject a legal interleave under the module growth budget.
+    let frontier = super::vector_profitability::deferred_native_frontier(&pre);
+    let candidates = discover_vectorization_candidates(&frontier).candidates;
     let result = run_kir_pass_pipeline(
         pre.module().clone(),
         KirOptimizationLevel::O3,
@@ -877,7 +868,13 @@ fn x86_single_map_loop_should_follow_bounded_profitability_without_padding_the_m
         .iter()
         .find(|explanation| explanation.disposition == CandidateDisposition::Accepted)
         .expect("accepted x86 map vector plan");
-    let expected = reference_vector_frontier_winner(&pre, &candidates, None);
+    let expected = reference_vector_frontier_winner(&frontier, &candidates, None);
+    let candidate = candidates
+        .iter()
+        .find(|c| (c.vf, c.uf) == expected)
+        .expect("winning candidate");
+    let trial = prepare_vectorization_trial(&frontier, candidate).expect("winning trial");
+    assert_eq!(accepted.growth, trial.plan.growth);
     assert_eq!(
         (accepted.vf, accepted.uf),
         expected,

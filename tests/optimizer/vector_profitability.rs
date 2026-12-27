@@ -133,6 +133,12 @@ fn frontier_state_with_profile(
     profile: KirTargetProfile,
 ) -> KirVerifiedProgramState {
     let initial = state_with_profile(source, name, profile);
+    deferred_native_frontier(&initial)
+}
+
+pub(super) fn deferred_native_frontier(
+    initial: &KirVerifiedProgramState,
+) -> KirVerifiedProgramState {
     let frontier = run_kir_multiversion_pass_pipeline(
         initial.module().clone(),
         KirOptimizationLevel::O3,
@@ -290,7 +296,7 @@ fn custom_native_profile_for_triple(
             )
             .expect("legal vector cost");
     }
-    builder.set_maximum_interleave_factor(4);
+    builder.set_maximum_interleave_factor(if triple.starts_with("aarch64-") { 2 } else { 4 });
     builder.build().expect("large-cost native profile")
 }
 
@@ -405,7 +411,9 @@ fn loop_source(function: &str, arguments: &str, trip: &str, contract: &str, body
     )
 }
 
-fn unknown_frontier_scenarios(candidates: &[calckernel::VectorizationCandidate]) -> Vec<u32> {
+pub(super) fn unknown_native_scenarios(
+    candidates: &[calckernel::VectorizationCandidate],
+) -> Vec<u32> {
     let threshold = candidates
         .iter()
         .map(|candidate| candidate.minimum_trip)
@@ -417,7 +425,10 @@ fn unknown_frontier_scenarios(candidates: &[calckernel::VectorizationCandidate])
         .max()
         .expect("non-empty frontier")
         .clamp(1, 64);
-    (threshold.saturating_sub(1)..=threshold.saturating_add(width - 1)).collect()
+    let first_full_window = (4 * width).max(threshold + width);
+    (threshold.saturating_sub(1)..threshold + width)
+        .chain(first_full_window..first_full_window + width)
+        .collect()
 }
 
 fn bounded_endpoint_scenarios(minimum: u32, maximum: u32, width: u32) -> Vec<u32> {
@@ -718,7 +729,7 @@ fn generalized_profitability_matrix_should_match_independent_scenario_winners() 
         }
         let scenarios = exact_trip
             .map(|iterations| vec![iterations])
-            .unwrap_or_else(|| unknown_frontier_scenarios(&candidates));
+            .unwrap_or_else(|| unknown_native_scenarios(&candidates));
         let (_, explanation) = assert_frontier_matches_reference(
             name,
             &state,
@@ -781,7 +792,7 @@ contract { requires noalias(source, destination); effects read(source), write(de
     ] {
         let state = frontier_state_with_profile(source, name, frontier_native_profile());
         let candidates = discover_vectorization_candidates(&state).candidates;
-        let scenarios = unknown_frontier_scenarios(&candidates);
+        let scenarios = unknown_native_scenarios(&candidates);
         outcomes.push(assert_frontier_matches_reference(
             name,
             &state,
@@ -1124,4 +1135,56 @@ fn runtime_chunk_failure_is_reported_as_insufficient_benefit_before_tail_search(
             calckernel::CandidateKey::LoopFrontier { vf: 2, uf: 1, .. }
         ) && failure.reason == "tail-cost"
     }));
+}
+
+#[test]
+fn native_unknown_trip_should_price_sustained_work_without_forcing_vector_width() {
+    let source = loop_source(
+        "shift",
+        "a: slice<u32>, b: slice<u32>, n: u32",
+        "n",
+        "contract { requires noalias(a, b); effects read(a), write(b); }",
+        "b[i] = a[i] + 11",
+    );
+    for triple in ["aarch64-unknown-linux-gnu", "x86_64-unknown-linux-gnu"] {
+        for (wide_cost, expected_vf) in [(1, 4), (2, 2)] {
+            let profile = custom_native_profile_for_triple(1, 1, wide_cost, triple);
+            let state = frontier_state_with_profile(&source, "shift.ck", profile);
+            let candidates = discover_vectorization_candidates(&state).candidates;
+            let scenarios = unknown_native_scenarios(&candidates);
+            assert!(candidates.iter().any(|candidate| candidate.vf == 4));
+            assert!(candidates.iter().any(|candidate| candidate.vf == 2));
+            let result = run_kir_pass_pipeline(
+                state.module().clone(),
+                KirOptimizationLevel::O3,
+                state.contract_facts(),
+            );
+            assert!(result.errors.is_empty(), "{:?}", result.errors);
+            let (vf, _) = accepted_choice(&result);
+            assert_eq!(vf, expected_vf, "{triple}, VF4 operation cost {wide_cost}");
+            let accepted = result
+                .vector_explanations
+                .iter()
+                .find(|explanation| {
+                    explanation.disposition == calckernel::CandidateDisposition::Accepted
+                })
+                .expect("accepted map");
+            assert!(
+                accepted
+                    .profitability
+                    .contains(&format!("trip=unknown;scenarios={};", scenarios.len())),
+                "{}",
+                accepted.profitability
+            );
+            assert_eq!(
+                accepted_choice(&result),
+                super::vectorize::reference_vector_frontier_winner_for_scenarios(
+                    &state,
+                    &candidates,
+                    None,
+                    &scenarios
+                )
+            );
+        }
+    }
 }

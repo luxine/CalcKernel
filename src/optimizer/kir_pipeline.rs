@@ -1731,6 +1731,7 @@ fn classify_loop_trip_estimate(
 fn loop_profitability_scenarios(
     estimate: LoopTripEstimate,
     candidates: &[super::VectorizationCandidate],
+    native_consumer: bool,
 ) -> Vec<u32> {
     match estimate {
         LoopTripEstimate::Exact { iterations } => vec![iterations],
@@ -1749,13 +1750,23 @@ fn loop_profitability_scenarios(
                 .map(|candidate| candidate.minimum_trip)
                 .min()
                 .unwrap_or(0);
-            // Anchor to the first profitable alternative: price its immediately
-            // lower scalar fallback plus one complete widest residue window.
-            // A costly candidate with a higher threshold cannot inflate the
-            // assumed trip horizon for every alternative.
+            // Include scalar fallback and every residue near the first profitable
+            // trip. Here a wider plan can spend most of its time in fallback.
             let start = minimum_horizon.saturating_sub(1);
-            let end = minimum_horizon.saturating_add(width.saturating_sub(1));
-            (start..=end).collect()
+            let end = minimum_horizon.saturating_add(width - 1);
+            if !native_consumer {
+                return (start..=end).collect();
+            }
+            let mut scenarios = Vec::with_capacity((2 * width + 1) as usize);
+            scenarios.extend(start..=end);
+            // Price sustained execution over one more residue window after
+            // four full groups of the widest plan. Anchor both windows to
+            // the same frontier, independent of any one plan's high cutoff.
+            let steady = (4 * width).max(end.saturating_add(1));
+            if steady > end {
+                scenarios.extend(steady..=steady.saturating_add(width - 1));
+            }
+            scenarios
         }
     }
 }
@@ -2665,7 +2676,8 @@ fn run_loop_simd_frontier(
             });
             continue;
         }
-        let scenarios = loop_profitability_scenarios(trip_estimate, &loop_candidates);
+        let scenarios =
+            loop_profitability_scenarios(trip_estimate, &loop_candidates, native_consumer);
         let representative_iterations = trip_estimate.representative(&loop_candidates);
         let scalar_cost_basis =
             loop_frontier_cost_basis(&loop_candidates[0], trip_estimate, &state.module().profile)?;

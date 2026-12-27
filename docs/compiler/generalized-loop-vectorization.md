@@ -84,8 +84,13 @@ proven-bounded or profile-estimated trips, the shared scenario set covers every
 point when the interval is shorter than the widest candidate, or its first and
 last residue windows of at most 64 iterations each, for at most 128 scenarios.
 For unknown trips, let `H` be the smallest minimum threshold among legal
-candidates and `W` the widest candidate width, capped at 64. The shared
-scenarios are `max(H - 1, 0)` through `H + W - 1`, so there are at most 65.
+candidates and `W` the widest candidate width, capped at 64. All targets
+price `max(H - 1, 0)` through `H + W - 1` to cover fallback and short loops.
+Native also prices `W` consecutive trip counts starting at `max(4W, H + W)`.
+This second window covers each remainder after at least four full groups of
+the widest alternative, allowing setup costs to amortize. Native considers at
+most 129 scenarios and WebAssembly retains at most 65. Neither window changes
+the runtime trip guard, legal lane widths, or the group admission threshold.
 The explanation uses `H` as its representative; a candidate whose own threshold
 is above a scenario is scored as scalar fallback with zero vector groups and
 zero scalar-tail work. All Loop SIMD and loop-SLP alternatives in the scope use
