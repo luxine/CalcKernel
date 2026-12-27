@@ -84,6 +84,11 @@ building Clang 22.1.8 for this target. The selection applies to fresh builds
 within that step. Restored prefixes still undergo the same manifest and object
 checks. The Linux performance jobs use their existing toolchains.
 
+Before bootstrapping LLVM, the Windows ARM64 job verifies the matching v143
+ATL headers and ARM64 library. If either is missing, the job installs the
+components on the hosted runner using the Visual Studio Installer. This keeps
+DIA support enabled in LLVM's PDB reader.
+
 The Windows ARM64 profile runtime is compiled with
 `/forceInterlockedFunctions-`: its freestanding object must use baseline inline
 atomics, not MSVC's default outlined CRT helpers. Bootstrap checks the compiled

@@ -248,6 +248,35 @@ fn native_ci_should_scope_the_v143_toolset_to_windows_arm64_bootstrap() {
 }
 
 #[test]
+fn native_ci_should_supply_matching_atl_only_for_the_windows_arm64_host() {
+    let workflow = read(".github/workflows/ci.yml");
+    let (before, _) = workflow
+        .split_once("      - name: Bootstrap pinned host oracle\n")
+        .expect("native host bootstrap");
+    let (preceding, step) = before
+        .rsplit_once("      - name: ")
+        .expect("ATL preparation");
+    assert!(preceding.contains("  native-hosts:\n"));
+    assert!(step.starts_with("Ensure MSVC v143 ATL for Windows ARM64\n"));
+    for required in [
+        "if: matrix.target == 'aarch64-pc-windows-msvc'",
+        "shell: pwsh",
+        "14.44.35207",
+        "'Microsoft.VisualStudio.Component.VC.14.44.17.14.ATL'",
+        "'Microsoft.VisualStudio.Component.VC.14.44.17.14.ATL.ARM64'",
+        "include/atlbase.h",
+        "lib/arm64/atls.lib",
+        "if (!(Test-AtlComponents)) { throw",
+    ] {
+        assert!(
+            step.contains(required),
+            "missing ATL prerequisite {required}"
+        );
+    }
+    assert_eq!(workflow.matches("VC.14.44.17.14.ATL").count(), 2);
+}
+
+#[test]
 fn native_host_ci_should_preserve_parallel_failures_before_darwin_diagnostics() {
     let workflow = read(".github/workflows/ci.yml");
     let suite = workflow

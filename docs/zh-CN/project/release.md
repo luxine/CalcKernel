@@ -62,6 +62,10 @@ MSVC 14.52.37025 为该目标构建 Clang 22.1.8 时会遇到编译器内部错�
 此选择只对该步骤中新构建的工具链生效。从缓存恢复的工具链仍须通过原有的清单和
 对象校验。Linux 性能作业继续使用各自原有的工具链。
 
+Windows ARM64 作业会在构建 LLVM 前检查配套的 v143 ATL 头文件和 ARM64 库。
+如果缺少其中任一项，作业会在托管运行器上使用 Visual Studio 安装程序补齐组件，
+保留 LLVM 的 PDB 读取器对 DIA 的支持。
+
 Windows ARM64 profile runtime 使用 `/forceInterlockedFunctions-` 编译，使 freestanding
 object 保留 baseline inline atomic，而不依赖 MSVC 默认生成的 CRT outline helper。
 Bootstrap 在接受 prefix 前检查已编译 object 的 undefined symbol，拒绝任何

@@ -148,6 +148,33 @@ jobs:
       - uses: dtolnay/rust-toolchain@4360b52568e2003a75bf9bc1d59f33a8e3fc893c
         with:
           toolchain: 1.90.0
+      - name: Ensure MSVC v143 ATL for Windows ARM64
+        if: matrix.target == 'aarch64-pc-windows-msvc'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $toolset = '14.44.35207'
+          $installer = Join-Path ([Environment]::GetEnvironmentVariable('ProgramFiles(x86)')) 'Microsoft Visual Studio/Installer'
+          $instance = & (Join-Path $installer 'vswhere.exe') -latest -products '*' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 Microsoft.VisualStudio.Component.VC.Tools.ARM64 -property installationPath
+          if ($LASTEXITCODE -ne 0 -or !$instance) { throw 'Windows ARM64 C++ tools unavailable' }
+          $atl = Join-Path $instance "VC/Tools/MSVC/$toolset/atlmfc"
+          function Test-AtlComponents {
+              (Test-Path -LiteralPath (Join-Path $atl 'include/atlbase.h') -PathType Leaf) -and
+                  (Test-Path -LiteralPath (Join-Path $atl 'lib/arm64/atls.lib') -PathType Leaf)
+          }
+          if (!(Test-AtlComponents)) {
+              Write-Host "Installing MSVC $toolset ATL for Windows ARM64"
+              $modify = @(
+                  'modify', '--installPath', ('"{0}"' -f $instance),
+                  '--add', 'Microsoft.VisualStudio.Component.VC.14.44.17.14.ATL',
+                  '--add', 'Microsoft.VisualStudio.Component.VC.14.44.17.14.ATL.ARM64',
+                  '--quiet', '--norestart'
+              )
+              $setup = Start-Process -FilePath (Join-Path $installer 'setup.exe') -ArgumentList $modify -Wait -PassThru
+              if ($setup.ExitCode -notin @(0, 3010)) { throw "Visual Studio ATL setup failed with code $($setup.ExitCode)" }
+          }
+          if (!(Test-AtlComponents)) { throw 'Required v143 ATL headers and ARM64 library are missing' }
+          Write-Host "Verified ATL headers and ARM64 library for MSVC $toolset"
       - name: Bootstrap pinned host oracle
         uses: ./.github/actions/bootstrap-ckc-llvm
         # MSVC 14.52.37025 hits C1001 while compiling Clang for Windows ARM64.
