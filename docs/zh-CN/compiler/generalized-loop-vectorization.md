@@ -192,7 +192,8 @@ identity 描述 legality evidence，budget identity 描述有界 analysis work�
 reconstruction；它使用 indexed worklist，并将建索引与每条已访问 edge 的工作计入
 `16 * kir_function_units + 64`，最多按 8192 个 function unit 计。Native cache key 包含 cost、proof 和
 完整的确定性 budget identity，因此变更规则后不能复用旧优化 evidence。Native 代码生成的缓存键还区分
-持续执行区间、AArch64 模加累加器、小循环调度、x86-64 向量转换和通道间取值不变性检查。
+持续执行区间、AArch64 模加累加器、小循环调度、x86-64 向量转换、macOS ARM64
+上的加法溢出检查调度和通道间取值不变性检查。
 KIR v3、公共 CLI、源语法和 Native/WASM ABI 保持原有契约。
 
 Affine analysis 按 KIR size 限制 work，限制 coefficient term 数量，dependence

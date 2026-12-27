@@ -81,6 +81,10 @@ library 通过 freestanding direct syscall 读取 `/proc/self/auxv`，fallback �
 fail closed 到 baseline，且不增加 libc 或 loader dependency。
 Generic AArch64 SVE/SVE2 member 只为 scheduling 使用固定 `neoverse-n2` LLVM tuning model；
 `target-cpu=generic`、显式 feature、runtime compatibility 与 feature audit 保持不变并继续作为权威。
+在 macOS ARM64 上，如果函数只有一个标量循环，且该循环写出经过溢出检查的 32 位
+无符号加法结果，Native O3 基线目标可以在默认 O3 优化结束后使用 LLVM 的
+`apple-m1` 调度模型。目标 CPU 保持为 `generic`，可选特性集仍为空。
+遇到溢出时，循环在写入失败元素之前结束，此前成功写入的结果仍然可见。
 显式 x86-64-v4 member 可为 scalar wrapping `i32` memory-map loop 请求十六路 LLVM
 vectorization。该规则排除 call、checked overflow、volatile/atomic memory、已有 vector 与
 已有 loop schedule；LLVM 仍检查 vectorization legality。baseline 与 v3 member 保留各自的

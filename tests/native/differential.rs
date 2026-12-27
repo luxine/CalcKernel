@@ -738,6 +738,65 @@ fn differential_vector_loop_should_match_o0_for_zero_short_exact_remainder_and_o
 }
 
 #[test]
+fn checked_map_and_zip_should_stop_before_writing_the_first_overflowing_element() {
+    type Map = unsafe extern "C" fn(*mut u32, u32, *mut u32, u32, u32) -> i32;
+    type Zip = unsafe extern "C" fn(*mut u32, u32, *mut u32, u32, *mut u32, u32, u32) -> i32;
+    let dir = super::support::temp::temp_dir("ckc-checked-add");
+    fs::create_dir(&dir).expect("create checked add directory");
+    let source = dir.join("checked.ck");
+    let kernels = [
+        include_str!("../../benches/oracles/fixtures/map_u32.ck").replace("fn kernel(", "fn map("),
+        include_str!("../../benches/oracles/fixtures/zip_u32.ck").replace("fn kernel(", "fn zip("),
+    ];
+    fs::write(&source, kernels.join("\n")).expect("write checked add kernels");
+    for level in ["-O0", "-O3"] {
+        let path = dir.join(format!("checked{level}{}", dynamic_suffix()));
+        let build = Command::new(env!("CARGO_BIN_EXE_ckc"))
+            .arg("build")
+            .arg(&source)
+            .args(["--kind", "dynamic", "--cpu", "baseline", level])
+            .args(["--overflow", "checked", "--bounds", "checked", "--out"])
+            .arg(&path)
+            .output()
+            .expect("build checked add kernels");
+        assert!(
+            build.status.success(),
+            "{}",
+            String::from_utf8_lossy(&build.stderr)
+        );
+        let library = DynamicLibrary::open(&path);
+        // SAFETY: These checked void exports take flattened slices and a count.
+        let map: Map = unsafe { library.symbol("map") };
+        let zip: Zip = unsafe { library.symbol("zip") };
+        for (n, fault) in [(0, 0), (5, 0), (5, 2), (5, 4), (5, 5)] {
+            let mut left = [1, 2, u32::MAX - 7, 4, 5, 6];
+            let mut right = [7; 6];
+            left[fault] = u32::MAX - 6;
+            let mut mapped = [0xdead_beef; 6];
+            let mut zipped = mapped;
+            let mut expected = mapped;
+            for i in 0..fault {
+                expected[i] = left[i] + 7;
+            }
+            let status = i32::from(fault < n);
+            // SAFETY: All slices are live, pairwise disjoint and cover n elements.
+            let a = left.as_mut_ptr();
+            let b = right.as_mut_ptr();
+            let map_status = unsafe { map(a, 6, mapped.as_mut_ptr(), 6, n as u32) };
+            let zip_status = unsafe { zip(a, 6, b, 6, zipped.as_mut_ptr(), 6, n as u32) };
+            assert_eq!(
+                (map_status, zip_status),
+                (status, status),
+                "{level} n={n} fault={fault}"
+            );
+            assert_eq!(mapped, expected, "{level} map n={n} fault={fault}");
+            assert_eq!(zipped, expected, "{level} zip n={n} fault={fault}");
+        }
+    }
+    fs::remove_dir_all(dir).expect("remove checked add directory");
+}
+
+#[test]
 fn native_seeded_sums_should_wrap_once_per_input_across_vector_and_scalar_paths() {
     let dir = super::support::temp::temp_dir("ckc-seeded-sums");
     fs::create_dir(&dir).expect("create seeded sum directory");

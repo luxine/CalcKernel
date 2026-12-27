@@ -23,6 +23,9 @@ paths.
 - Baseline x86-64 O3 lowers eligible unsigned vector conversions to binary64
   using an exact high-word shuffle and subtraction. The CPU baseline and
   floating-point requirements are unchanged.
+- On macOS ARM64, Native O3 tunes instruction scheduling for eligible scalar
+  loops that check unsigned addition for overflow. The CPU baseline and
+  behavior on overflow are unchanged.
 - Native multiversion builds inline target selection into the cold dispatch
   entry. Concurrent first calls still publish one compatible target. Later
   calls use the cached function pointer.

@@ -1456,6 +1456,23 @@ fn profile_runtime_hot_counter_path_should_use_one_relaxed_fetch_add() {
 }
 
 #[test]
+fn native_object_caches_should_track_vector_cast_and_checked_add_schedules() {
+    let commands = read("src/cli/commands.rs");
+    for kind in ["native-cpu;host-only", "multiversion;separate-modules"] {
+        let contract = commands
+            .lines()
+            .find(|line| line.contains("kir-v3;strict-fp;") && line.contains(kind))
+            .expect("Native code generation contract");
+        for identity in [
+            "x86-u32-f64-high-word-v1",
+            "aarch64-darwin-checked-add-schedule-v1",
+        ] {
+            assert!(contract.contains(identity), "{kind} must track {identity}");
+        }
+    }
+}
+
+#[test]
 fn native_cache_schema4_contract_should_bind_complete_bundle_and_atomic_outputs() {
     let key = read("src/cli/cache/key.rs");
     let entry = read("src/cli/cache/entry.rs");

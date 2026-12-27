@@ -57,6 +57,7 @@
 #include <llvm/Analysis/ScalarEvolution.h>
 #include <llvm/Analysis/TargetLibraryInfo.h>
 #include <llvm/Analysis/TargetTransformInfo.h>
+#include <llvm/Analysis/ValueTracking.h>
 #include <llvm/Object/ObjectFile.h>
 #include <llvm/Object/Archive.h>
 #include <llvm/Object/ArchiveWriter.h>
@@ -2327,6 +2328,130 @@ bool contains_fixed_vector_operation(const llvm::Loop &loop) {
     return false;
 }
 
+// Keep this scheduling choice local to a single scalar map or zip. A function
+// with a second loop (including a runtime alias fallback) may need a different
+// schedule, even when one of its loops has this shape.
+bool is_checked_uadd_map_or_zip(llvm::Function &function) {
+    const llvm::CallBase *add = nullptr;
+    const llvm::StoreInst *store = nullptr;
+    llvm::SmallVector<const llvm::LoadInst *, 2> loads;
+    for (const llvm::BasicBlock &block : function) {
+        for (const llvm::Instruction &inst : block) {
+            if (inst.getType()->isVectorTy() ||
+                inst.getType()->isFloatingPointTy() ||
+                llvm::any_of(inst.operands(), [](const llvm::Use &use) {
+                    return use->getType()->isVectorTy() ||
+                           use->getType()->isFloatingPointTy();
+                })) {
+                return false;
+            }
+            if (const auto *load = llvm::dyn_cast<llvm::LoadInst>(&inst)) {
+                if (!load->isSimple() || loads.size() == 2 ||
+                    !llvm::isa<llvm::Argument>(
+                        llvm::getUnderlyingObject(load->getPointerOperand()))) {
+                    return false;
+                }
+                loads.push_back(load);
+            } else if (const auto *write = llvm::dyn_cast<llvm::StoreInst>(&inst)) {
+                if (store != nullptr || !write->isSimple() ||
+                    !llvm::isa<llvm::Argument>(
+                        llvm::getUnderlyingObject(write->getPointerOperand()))) {
+                    return false;
+                }
+                store = write;
+            } else if (const auto *call = llvm::dyn_cast<llvm::CallBase>(&inst)) {
+                const auto id = call->getIntrinsicID();
+                if (&block == &function.getEntryBlock() &&
+                    (id == llvm::Intrinsic::assume ||
+                     id == llvm::Intrinsic::experimental_noalias_scope_decl)) {
+                    continue;
+                }
+                if (id != llvm::Intrinsic::uadd_with_overflow || add != nullptr ||
+                    !call->getArgOperand(0)->getType()->isIntegerTy(32)) {
+                    return false;
+                }
+                add = call;
+            } else if (inst.mayReadOrWriteMemory()) {
+                return false;
+            }
+        }
+    }
+    if (add == nullptr || store == nullptr || loads.empty()) {
+        return false;
+    }
+
+    // The header tests the overflow bit. Only the success edge reaches the
+    // latch, which stores the sum and advances the loop.
+    llvm::DominatorTree dominators(function);
+    llvm::LoopInfo loops(dominators);
+    auto all_loops = loops.getLoopsInPreorder();
+    if (all_loops.size() != 1) {
+        return false;
+    }
+    const llvm::Loop &loop = *all_loops.front();
+    if (loop.getNumBlocks() != 2 || loop.getHeader() != add->getParent() ||
+        loop.getLoopLatch() != store->getParent() ||
+        !llvm::hasSingleElement(loop.getHeader()->phis())) {
+        return false;
+    }
+    for (const llvm::LoadInst *load : loads) {
+        if (load->getParent() != loop.getHeader() ||
+            (add->getArgOperand(0) != load && add->getArgOperand(1) != load)) {
+            return false;
+        }
+    }
+    for (const llvm::Use &arg : add->args()) {
+        if (!llvm::isa<llvm::LoadInst>(arg) && !loop.isLoopInvariant(arg)) {
+            return false;
+        }
+    }
+    const auto *branch =
+        llvm::dyn_cast<llvm::BranchInst>(loop.getHeader()->getTerminator());
+    auto extracts = [add](const llvm::Value *value, unsigned index) {
+        const auto *field = llvm::dyn_cast<llvm::ExtractValueInst>(value);
+        return field != nullptr && field->getAggregateOperand() == add &&
+               field->getNumIndices() == 1 && field->getIndices()[0] == index;
+    };
+    return branch != nullptr && branch->isConditional() &&
+           !loop.contains(branch->getSuccessor(0)) &&
+           branch->getSuccessor(1) == store->getParent() &&
+           extracts(branch->getCondition(), 1) &&
+           extracts(store->getValueOperand(), 0);
+}
+
+void attach_aarch64_darwin_checked_uadd_tuning(
+    llvm::Module &module, const llvm::TargetMachine &target) {
+    const llvm::Triple &triple = target.getTargetTriple();
+    if (target.getTargetCPU() != "generic" ||
+        !target.getTargetFeatureString().empty() ||
+        triple.getArch() != llvm::Triple::aarch64 ||
+        triple.getVendor() != llvm::Triple::Apple ||
+        !triple.isMacOSX() ||
+        triple.getObjectFormat() != llvm::Triple::MachO ||
+        module.getTargetTriple().str() != triple.str()) {
+        return;
+    }
+    for (llvm::Function &function : module) {
+        if (function.isDeclaration() || function.hasFnAttribute("tune-cpu")) {
+            continue;
+        }
+        const llvm::Attribute cpu = function.getFnAttribute("target-cpu");
+        const llvm::Attribute features =
+            function.getFnAttribute("target-features");
+        if ((cpu.isStringAttribute() && cpu.getValueAsString() != "generic") ||
+            (features.isStringAttribute() &&
+             !features.getValueAsString().empty()) ||
+            !is_checked_uadd_map_or_zip(function)) {
+            continue;
+        }
+        // Keep the per-function ISA explicit when selecting the scheduling model.
+        function.addFnAttr("target-cpu", target.getTargetCPU());
+        function.addFnAttr("target-features",
+                           target.getTargetFeatureString());
+        function.addFnAttr("tune-cpu", "apple-m1");
+    }
+}
+
 void attach_prevectorized_loop_unroll_disable(llvm::Module &module) {
     for (llvm::Function &function : module) {
         if (function.isDeclaration() || function.empty()) {
@@ -2737,6 +2862,8 @@ extern "C" int32_t ckc_llvm_module_optimize(
 
         if (level == llvm::OptimizationLevel::O3) {
             use_x86_64_baseline_ui_to_fp_spread(*module->value, *target);
+            attach_aarch64_darwin_checked_uadd_tuning(*module->value,
+                                                      *target->value);
         }
 
         std::string message;

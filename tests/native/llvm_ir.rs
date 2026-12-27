@@ -2,8 +2,8 @@ use super::support::compiler::optimized_module;
 use calckernel::{
     BoundsMode, EmitLlvmOptions, KirBoundsMode, KirBuildConfig, KirConsumer, KirFailureKind,
     KirInstructionKind, KirOptimizationLevel, KirOverflowMode, KirSanitizerMode, NativeContext,
-    NativeOptimizationLevel, NativeStage, NativeTarget, OverflowMode, SourceFile, build_kir_module,
-    check, lower_native_kir_module, lower_to_mir, run_kir_pass_pipeline,
+    NativeCpu, NativeOptimizationLevel, NativeStage, NativeTarget, OverflowMode, SourceFile,
+    build_kir_module, check, lower_native_kir_module, lower_to_mir, run_kir_pass_pipeline,
     test_invalid_module_verification,
 };
 
@@ -52,6 +52,22 @@ fn checked_llvm(source_text: &str, overflow: OverflowMode, bounds: BoundsMode) -
 }
 
 fn optimized_llvm(source_text: &str, level: NativeOptimizationLevel) -> String {
+    optimized_llvm_for_target(
+        source_text,
+        level,
+        NativeCpu::Native,
+        OverflowMode::Unchecked,
+        BoundsMode::Unchecked,
+    )
+}
+
+fn optimized_llvm_for_target(
+    source_text: &str,
+    level: NativeOptimizationLevel,
+    cpu: NativeCpu,
+    overflow: OverflowMode,
+    bounds: BoundsMode,
+) -> String {
     let opt_level = match level {
         NativeOptimizationLevel::O0 => 0,
         NativeOptimizationLevel::O1 => 1,
@@ -62,11 +78,11 @@ fn optimized_llvm(source_text: &str, level: NativeOptimizationLevel) -> String {
         source_text,
         opt_level,
         KirConsumer::NativeLibrary,
-        OverflowMode::Unchecked,
-        BoundsMode::Unchecked,
+        overflow,
+        bounds,
     );
     let context = NativeContext::new().expect("native context");
-    let target = NativeTarget::host().expect("host target");
+    let target = NativeTarget::host_with_cpu(cpu).expect("host target");
     lower_native_kir_module(&context, &target, &kir, &EmitLlvmOptions::default())
         .expect("structural LLVM lowering")
         .verify()
@@ -77,6 +93,70 @@ fn optimized_llvm(source_text: &str, level: NativeOptimizationLevel) -> String {
         .expect("PassBuilder and second verification")
         .to_ir_string()
         .expect("print optimized module")
+}
+
+#[test]
+fn checked_add_scheduling_should_be_local_to_baseline_macos_arm64_o3_loops() {
+    use NativeCpu::{Baseline, Native};
+    use NativeOptimizationLevel::{O0, O1, O2, O3};
+    use OverflowMode::{Checked, Unchecked};
+
+    let source = [
+        include_str!("../../benches/oracles/fixtures/map_u32.ck").replace("fn kernel(", "fn map("),
+        include_str!("../../benches/oracles/fixtures/zip_u32.ck").replace("fn kernel(", "fn zip("),
+        include_str!("../../benches/oracles/fixtures/runtime_noalias.ck")
+            .replace("fn kernel(", "fn runtime_alias("),
+        include_str!("../../benches/oracles/fixtures/modular_reduction.ck")
+            .replace("fn kernel(", "fn reduction("),
+        "export fn scalar(a: u32, b: u32) -> u32 { return a + b; }".to_owned(),
+    ]
+    .join("\n");
+    let tune = r#""tune-cpu"="apple-m1""#;
+    for (level, cpu, overflow) in [
+        (O0, Baseline, Checked),
+        (O1, Baseline, Checked),
+        (O2, Baseline, Checked),
+        (O3, Native, Checked),
+        (O3, Baseline, Unchecked),
+    ] {
+        let ir = optimized_llvm_for_target(&source, level, cpu, overflow, BoundsMode::Checked);
+        assert!(!ir.contains(tune), "{level:?} {cpu:?} {overflow:?}\n{ir}");
+    }
+    let ir = optimized_llvm_for_target(&source, O3, Baseline, Checked, BoundsMode::Checked);
+    assert!(ir.contains("@llvm.uadd.with.overflow.i32("), "{ir}");
+    if !cfg!(all(target_os = "macos", target_arch = "aarch64")) {
+        assert!(!ir.contains(tune), "{ir}");
+        return;
+    }
+
+    // Attribute groups can be shared. Resolve each definition to its own group.
+    let mut tuned = Vec::new();
+    for definition in ir.lines().filter(|line| line.starts_with("define ")) {
+        let Some(group) = definition
+            .split_whitespace()
+            .find(|word| word.starts_with('#'))
+        else {
+            continue;
+        };
+        let prefix = format!("attributes {group} = ");
+        let attrs = ir
+            .lines()
+            .find_map(|line| line.strip_prefix(&prefix))
+            .expect("attribute group");
+        if attrs.contains(tune) {
+            assert!(attrs.contains(r#""target-cpu"="generic""#), "{attrs}");
+            assert!(
+                attrs
+                    .split_whitespace()
+                    .any(|attr| attr == r#""target-features""#),
+                "{attrs}"
+            );
+            let (_, symbol) = definition.split_once('@').expect("function symbol");
+            tuned.push(symbol.split_once('(').expect("parameters").0);
+        }
+    }
+    tuned.sort_unstable();
+    assert_eq!(tuned, ["map", "zip"], "{ir}");
 }
 
 #[test]

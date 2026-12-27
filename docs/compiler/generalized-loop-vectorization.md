@@ -255,8 +255,9 @@ an indexed worklist and charges index construction and each visited edge against
 include the cost, proof and complete deterministic budget identities, so older
 optimization evidence cannot be reused under changed rules. The Native code
 generation key also distinguishes the sustained-trip window, AArch64 modular
-accumulator, small-loop scheduling, x86-64 vector conversion and lane-invariance
-checks. KIR v3, public CLI, source syntax and Native/WASM ABI remain unchanged.
+accumulator, small-loop scheduling, x86-64 vector conversion, macOS ARM64
+checked-add scheduling and lane-invariance checks. KIR v3, public CLI, source
+syntax and Native/WASM ABI remain unchanged.
 
 Affine analysis bounds work by KIR size, caps coefficient terms, and stops
 dependence enumeration on exhaustion. Optional dead-scalar recognition is bounded
