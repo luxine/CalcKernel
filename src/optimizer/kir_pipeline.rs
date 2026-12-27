@@ -363,11 +363,18 @@ pub(crate) fn run_kir_pass_pipeline_with_profile(
     }
 
     if level == KirOptimizationLevel::O3 {
-        let simplified = match kir_passes::canonicalize_kir_loops(&mut module) {
+        // The standalone entry point supplies its own rollback copy. Here
+        // sccp-range has already retained the exact pre-transaction state.
+        let simplified = match kir_passes::canonicalize_kir_loops_transaction(&mut module) {
             Ok(simplified) => simplified,
             Err(error) => {
                 result.errors.push(error);
-                result.module = module;
+                result.module = result
+                    .verification_cache
+                    .as_ref()
+                    .expect("verified sccp-range input to loop simplification")
+                    .module
+                    .clone();
                 return result;
             }
         };
@@ -532,15 +539,21 @@ pub(crate) fn run_kir_pass_pipeline_with_profile(
             return result;
         }
 
-        let memory_changed =
-            match kir_passes::run_memory_ssa_refine(&mut module, result.contract_facts.as_ref()) {
-                Ok(changed) => changed,
-                Err(error) => {
-                    result.errors.push(error);
-                    result.module = module;
-                    return result;
-                }
-            };
+        if let Err(error) =
+            kir_passes::run_memory_ssa_refine(&mut module, result.contract_facts.as_ref())
+        {
+            result.errors.push(error);
+            result.module = module;
+            return result;
+        }
+        // The previous pass just verified this exact input. Compare against
+        // its retained snapshot instead of making another full module copy.
+        let memory_changed = result
+            .verification_cache
+            .as_ref()
+            .expect("verified inline pass input to memory refinement")
+            .module
+            != module;
         if !record_current_pass(
             &module,
             "memory-ssa-refine",
@@ -3894,7 +3907,7 @@ fn rewrite_error(message: &str, proof: Option<ProofId>) -> EvidenceValidationErr
 mod tests {
     use super::*;
     use crate::{
-        FactId, KirBoundsMode, KirBuildConfig, KirConsumer, KirInstructionKind,
+        BlockId, FactId, KirBoundsMode, KirBuildConfig, KirConsumer, KirInstructionKind,
         KirOptimizationLevel, KirOverflowMode, KirSanitizerMode, KirTargetProfile, KirWasmFeatures,
         SourceFile, ValueId, build_kir_module, build_kir_module_with_profile, check,
         import_contract_facts, lower_to_mir,
@@ -3923,6 +3936,71 @@ mod tests {
         assert!(result.errors.is_empty(), "{:?}", result.errors);
         assert_eq!(result.eliminated_guards.len(), 1);
         result
+    }
+
+    #[test]
+    fn loop_simplify_failure_should_restore_the_last_verified_pipeline_snapshot() {
+        let checked = check(&SourceFile::new(
+            "loop-simplify-rollback.ck",
+            "export fn repeated(flag: bool, a: u32, b: u32, n: u32) -> u32 { let i: u32 = 0; let total: u32 = 0; while i < n { if flag { i = i + 1; continue; } total = total + a; i = i + 1; } let j: u32 = 0; while j < n { if !flag { j = j + 1; continue; } total = total + b; j = j + 1; } return total; }",
+        ));
+        assert!(checked.diagnostics.is_empty(), "{:?}", checked.diagnostics);
+        let mut module = build_kir_module(
+            &lower_to_mir(&checked.checked_program).expect("MIR"),
+            KirBuildConfig {
+                consumer: KirConsumer::Inspection,
+                overflow_mode: KirOverflowMode::Unchecked,
+                bounds_mode: KirBoundsMode::Unchecked,
+                sanitizer_mode: KirSanitizerMode::Disabled,
+            },
+        )
+        .expect("KIR");
+        let loop_analysis = crate::optimizer::analyze_natural_loops(&module.functions[0]);
+        assert_eq!(loop_analysis.loops.len(), 2);
+        assert!(
+            loop_analysis
+                .loops
+                .iter()
+                .all(|loop_info| loop_info.latches.len() >= 2)
+        );
+        // Two loop-latch bridges are needed. The first can take MAX-1, and
+        // the second allocation then fails when its counter would overflow.
+        module.functions[0].blocks[0].id = BlockId::from_index(u32::MAX - 2);
+        assert!(crate::validate_kir_module(&module).errors.is_empty());
+
+        let mut partial = module.clone();
+        let transaction_error =
+            crate::optimizer::kir_passes::canonicalize_kir_loops_transaction(&mut partial)
+                .expect_err("second bridge allocation must exhaust block IDs");
+        assert_eq!(transaction_error, "KIR block identity space is exhausted");
+        assert!(
+            partial.functions[0]
+                .blocks
+                .iter()
+                .any(|block| block.id == BlockId::from_index(u32::MAX - 1))
+        );
+        let mut transaction = module.clone();
+        let wrapper_error = crate::optimizer::kir_passes::canonicalize_kir_loops(&mut transaction)
+            .expect_err("standalone loop transaction must propagate the error");
+        assert_eq!(wrapper_error, "KIR block identity space is exhausted");
+        assert_eq!(
+            transaction, module,
+            "standalone loop transaction must restore its input"
+        );
+
+        let result = run_kir_pass_pipeline(module, KirOptimizationLevel::O3, None);
+        assert_eq!(result.errors, vec!["KIR block identity space is exhausted"]);
+        assert_eq!(
+            result.records.last().map(|record| record.name.as_str()),
+            Some("sccp-range")
+        );
+        let verified = &result
+            .verification_cache
+            .as_ref()
+            .expect("sccp-range snapshot")
+            .module;
+        assert_eq!(&result.module, verified);
+        assert!(crate::validate_kir_module(&result.module).errors.is_empty());
     }
 
     fn rejects_false_preservation(mut result: KirPassManagerResult) {

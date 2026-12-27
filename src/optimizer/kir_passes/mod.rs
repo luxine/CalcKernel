@@ -38,6 +38,7 @@ pub(crate) use inline::run_effect_aware_inline;
 pub use invariant_load::prepare_wasm_invariant_load_trial;
 pub(crate) use licm::run_licm;
 pub(crate) use load_forward::run_load_forwarding;
+pub(super) use loop_simplify::canonicalize_kir_loops_transaction;
 pub use loop_simplify::{LoopSimplifyResult, canonicalize_kir_loops};
 pub(crate) use memory::run_memory_ssa_refine;
 pub(crate) use modular_affine::run_modular_affine_composition;

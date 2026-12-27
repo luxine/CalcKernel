@@ -7,8 +7,7 @@ use super::super::{ContractFactSet, refine_memory_ssa_with_effects, solve_kir_ef
 pub(crate) fn run_memory_ssa_refine(
     module: &mut KirModule,
     contracts: Option<&ContractFactSet>,
-) -> Result<bool, String> {
-    let before = module.clone();
+) -> Result<(), String> {
     let unsafe_functions = contracts.map_or_else(BTreeSet::new, |contracts| {
         contracts
             .instances()
@@ -29,6 +28,6 @@ pub(crate) fn run_memory_ssa_refine(
         contracts.map(ContractFactSet::facts),
         &solved.summaries,
     )
-    .map_err(|error| error.message)?;
-    Ok(*module != before)
+    .map(|_| ())
+    .map_err(|error| error.message)
 }

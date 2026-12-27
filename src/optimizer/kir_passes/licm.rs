@@ -68,7 +68,7 @@ fn run_with_config(
         if analysis.loops.is_empty() {
             continue;
         }
-        let original = function.clone();
+        let mut original = None;
         let mut remaining =
             super::super::ScalarAnalysisBudget::for_function(function, config).max_steps();
         let mut hoisted = 0_u32;
@@ -135,6 +135,18 @@ fn run_with_config(
                                         break 'loops;
                                     }
                                 };
+                                // This loop's queries all see the same immutable function.
+                                // Cache a successful origin only after independent validation.
+                                if let Some(origin) = source
+                                    && !super::super::verify::verify_ssa_forwarding(
+                                        function, value, origin,
+                                    )
+                                {
+                                    return Err(
+                                        "LICM forwarding claim does not match every SSA input"
+                                            .to_string(),
+                                    );
+                                }
                                 forwarding.insert(value, source);
                                 source
                             };
@@ -142,11 +154,6 @@ fn run_with_config(
                                 can_move = false;
                                 break;
                             };
-                            if !super::super::verify::verify_ssa_forwarding(function, value, source)
-                            {
-                                return Err("LICM forwarding claim does not match every SSA input"
-                                    .to_string());
-                            }
                             replacements.insert(value, source);
                         }
                         if can_move {
@@ -169,6 +176,9 @@ fn run_with_config(
             if moved.is_empty() {
                 continue;
             }
+            // Preserve the whole function at the first actual mutation. An
+            // exhausted query before this point has nothing to roll back.
+            original.get_or_insert_with(|| function.clone());
             for block in &mut function.blocks {
                 block
                     .instructions
@@ -187,7 +197,9 @@ fn run_with_config(
             }
         }
         if exhausted {
-            *function = original;
+            if let Some(original) = original {
+                *function = original;
+            }
             result.exhausted_functions.push(function.id);
         } else {
             result.hoisted = result.hoisted.saturating_add(hoisted);
@@ -684,6 +696,76 @@ mod tests {
         assert_eq!(multiply(&module).0, module.functions[0].blocks[0].id);
         let validation = crate::validate_kir_module(&module);
         assert!(validation.errors.is_empty(), "{:?}", validation.errors);
+    }
+
+    #[test]
+    fn licm_late_budget_exhaustion_should_rollback_earlier_loop_hoists() {
+        let checked = check(&SourceFile::new(
+            "licm-two-loops.ck",
+            "export fn repeated(a: u32, b: u32, n: u32) -> u32 { let i: u32 = 0; let first: u32 = 0; while i < n { let scale: u32 = a * b; first = first + scale; i = i + 1; } let j: u32 = 0; let second: u32 = 0; while j < n { let shift: u32 = a * b + a; second = second + shift; j = j + 1; } return first + second; }",
+        ));
+        assert!(checked.diagnostics.is_empty());
+        let original = build_kir_module(
+            &lower_to_mir(&checked.checked_program).expect("MIR"),
+            KirBuildConfig {
+                consumer: KirConsumer::Inspection,
+                overflow_mode: KirOverflowMode::Unchecked,
+                bounds_mode: KirBoundsMode::Unchecked,
+                sanitizer_mode: KirSanitizerMode::Disabled,
+            },
+        )
+        .expect("KIR");
+        let analyses = analyses(&original);
+        assert_eq!(analyses[0].loops.len(), 2);
+        let maximum = super::super::super::ScalarAnalysisBudget::for_function(
+            &original.functions[0],
+            super::super::super::ScalarAnalysisConfig::default(),
+        )
+        .max_steps();
+
+        // LICM visits loops in reverse analysis order. Isolate that first
+        // loop and find a limit that completes its hoist, while the complete
+        // function exhausts later in the next loop.
+        let mut first_loop = analyses.clone();
+        first_loop[0].loops = vec![
+            analyses[0]
+                .loops
+                .last()
+                .expect("first visited loop")
+                .clone(),
+        ];
+        let mut witnessed = false;
+        for limit in 0..=maximum {
+            let mut first_module = original.clone();
+            let first = run_with_config(
+                &mut first_module,
+                &BTreeSet::new(),
+                &first_loop,
+                super::super::super::ScalarAnalysisConfig::with_max_steps(limit),
+            )
+            .expect("single-loop budget fallback");
+            if first.exhausted_functions.is_empty() && first.hoisted != 0 {
+                let mut full_module = original.clone();
+                let full = run_with_config(
+                    &mut full_module,
+                    &BTreeSet::new(),
+                    &analyses,
+                    super::super::super::ScalarAnalysisConfig::with_max_steps(limit),
+                )
+                .expect("two-loop budget fallback");
+                if !full.exhausted_functions.is_empty() {
+                    assert_eq!(full.exhausted_functions, vec![original.functions[0].id]);
+                    assert_eq!(full.hoisted, 0);
+                    assert_eq!(full_module, original);
+                    witnessed = true;
+                    break;
+                }
+            }
+        }
+        assert!(
+            witnessed,
+            "the chosen loops must exhaust only after one can hoist"
+        );
     }
 
     #[test]

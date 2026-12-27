@@ -25,7 +25,7 @@ pub fn canonicalize_kir_loops(module: &mut KirModule) -> Result<LoopSimplifyResu
     }
 }
 
-fn canonicalize_kir_loops_transaction(
+pub(in crate::optimizer) fn canonicalize_kir_loops_transaction(
     module: &mut KirModule,
 ) -> Result<LoopSimplifyResult, String> {
     let mut result = LoopSimplifyResult::default();

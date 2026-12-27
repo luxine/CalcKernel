@@ -324,6 +324,10 @@ impl ContractFactSet {
         &mut self,
         module: &KirModule,
     ) -> Result<bool, ContractFactImportError> {
+        // No imported facts or contract ancestry can be invalidated.
+        if self.instances.is_empty() && self.facts.facts().is_empty() {
+            return Ok(false);
+        }
         let functions = module
             .functions
             .iter()
