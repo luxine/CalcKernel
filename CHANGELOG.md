@@ -20,6 +20,9 @@ paths.
   eligible modular sums in AArch64 vector registers and allows small fixed
   vector loops to unroll. Native and WebAssembly SIMD128 keep per-iteration
   index values distinct when an expression uses the index as data.
+- Native multiversion builds inline target selection into the cold dispatch
+  entry. Concurrent first calls still publish one compatible target. Later
+  calls use the cached function pointer.
 - Supported matrix-column and normalization paths reuse checked vector
   machinery. Stencil legality uses the shared checker while source exposure
   remains limited to the supported 3x3 interior. Unsupported access patterns

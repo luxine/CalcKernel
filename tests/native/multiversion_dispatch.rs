@@ -284,6 +284,12 @@ fn multiversion_dispatch_acceptance_artifact_set_should_be_auditable() {
 
 #[test]
 fn abi_multiversion_llvm_thunk_should_keep_public_abi_and_publish_one_tail_target() {
+    for level in [NativeOptimizationLevel::O0, NativeOptimizationLevel::O3] {
+        check_dispatch_thunk(level);
+    }
+}
+
+fn check_dispatch_thunk(level: NativeOptimizationLevel) {
     let kir = optimized_module(
         "export fn answer(value: i32) -> i32 { return value + 1; }",
         3,
@@ -323,6 +329,23 @@ fn abi_multiversion_llvm_thunk_should_keep_public_abi_and_publish_one_tail_targe
         "{text}"
     );
     assert!(text.contains("@__ck_mv_answer_fixture_v3"), "{text}");
+    let helper = "__ck_mv_0102030405060708_answer_resolve";
+    let entry = "__ck_mv_0102030405060708_answer_resolve_entry";
+    let slot = text
+        .lines()
+        .find(|line| line.contains("_answer_slot ="))
+        .expect("dispatch slot");
+    assert!(slot.contains(entry), "{slot}");
+    let helper_attributes = dispatch_attributes(&text, helper);
+    let entry_attributes = dispatch_attributes(&text, entry);
+    assert!(
+        helper_attributes.contains("cold") && helper_attributes.contains("alwaysinline"),
+        "{helper_attributes}"
+    );
+    assert!(
+        entry_attributes.contains("cold") && entry_attributes.contains("noinline"),
+        "{entry_attributes}"
+    );
     assert!(text.contains("load atomic ptr"), "{text}");
     assert!(text.contains("cmpxchg ptr"), "{text}");
     assert!(text.contains("musttail call"), "{text}");
@@ -343,9 +366,24 @@ fn abi_multiversion_llvm_thunk_should_keep_public_abi_and_publish_one_tail_targe
     let optimized = verified
         .audit()
         .expect("dispatch fact audit")
-        .optimize(&target, NativeOptimizationLevel::O3)
+        .optimize(&target, level)
         .expect("baseline dispatch optimization");
     let optimized_ir = optimized.to_ir_string().expect("optimized dispatch IR");
+    assert!(
+        !optimized_ir.contains(&format!("@{helper}(")),
+        "{optimized_ir}"
+    );
+    assert!(
+        optimized_ir.contains(&format!("@{entry}(")),
+        "{optimized_ir}"
+    );
+    for ir in [&text, &optimized_ir] {
+        let publication = ir
+            .lines()
+            .find(|line| line.contains("cmpxchg ptr"))
+            .expect("atomic publication");
+        assert!(publication.contains("acq_rel acquire"), "{publication}");
+    }
     assert!(
         optimized_ir.contains("load atomic i64") || optimized_ir.contains("load atomic ptr"),
         "{optimized_ir}"
@@ -396,4 +434,15 @@ fn definition_signature<'a>(ir: &'a str, name: &str) -> &'a str {
         .find(|line| line.starts_with("define ") && line.contains(&format!("@{name}(")))
         .and_then(|line| line.split(" {").next())
         .expect("function definition")
+}
+
+fn dispatch_attributes<'a>(ir: &'a str, name: &str) -> &'a str {
+    let group = definition_signature(ir, name)
+        .rsplit_once(" #")
+        .and_then(|(_, suffix)| suffix.split_whitespace().next())
+        .expect("dispatch attribute group");
+    let prefix = format!("attributes #{group} = ");
+    ir.lines()
+        .find(|line| line.starts_with(&prefix))
+        .expect("attribute definition")
 }

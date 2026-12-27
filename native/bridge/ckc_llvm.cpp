@@ -3054,7 +3054,9 @@ extern "C" int32_t ckc_llvm_module_add_multiversion_dispatch(
         auto *resolver = llvm::Function::Create(
             resolver_type, llvm::GlobalValue::InternalLinkage,
             stem + "_resolve", llvm_module);
-        resolver->addFnAttr(llvm::Attribute::NoInline);
+        // The typed slot entry below is the only caller. Keep the detector
+        // and publication together on that cold path, off the public thunk.
+        resolver->addFnAttr(llvm::Attribute::AlwaysInline);
         resolver->addFnAttr(llvm::Attribute::Cold);
         auto *resolve_entry = llvm::Function::Create(
             function_type, llvm::GlobalValue::InternalLinkage,

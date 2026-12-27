@@ -67,7 +67,9 @@ verified target variant，以及 compiler-private dispatch runtime 作为不同 
 lowering。每个 object 在 assembly 前都通过 verifier 与 feature audit。baseline-safe detector
 只识别闭合的 x86-64 v3/v4 和 Linux AArch64 SVE/SVE2 tier；状态不完整时 fail closed，并把
 normalized result 返回给未解析 root。该 root 的 private acquire-release function-pointer slot
-是唯一 publication/cache layer；并发 first call 可以重复 detection，后续调用不会重复。
+负责发布和缓存检测结果。并发的首次调用可能重复检测，后续调用直接使用已发布的指针。
+该槽最初指向一个与基线实现签名和调用约定一致的冷路径入口。编译器把选择目标并原子发布
+结果的私有函数内联到这个入口。热路径的分派跳板保持独立。
 Public Native C ABI thunk 的 name、
 address、signature、checked-status behavior 与 visibility 保持；baseline、variant、detector、
 runtime symbol 都隐藏。

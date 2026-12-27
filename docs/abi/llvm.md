@@ -96,7 +96,11 @@ feature-audited before assembly. The baseline-safe detector recognizes only the
 closed x86-64 v3/v4 and Linux AArch64 SVE/SVE2 tiers, fails closed on incomplete
 state, and returns one normalized result to the unresolved root. That root's
 private acquire-release function-pointer slot is the sole publication/cache
-layer; concurrent first calls may repeat detection, while later calls never do.
+layer. Concurrent first calls may repeat detection. Later calls use the published
+pointer. The slot initially points to a cold entry with the baseline
+implementation's signature and calling convention. The compiler inlines the
+private helper for target selection and atomic publication into that entry.
+The hot thunk remains separate.
 Linux AArch64 executables use the startup-stack auxv snapshot; dynamic libraries
 that have no CK entry point read `/proc/self/auxv` through freestanding direct
 system calls and fail closed to baseline if that fallback is unavailable or
