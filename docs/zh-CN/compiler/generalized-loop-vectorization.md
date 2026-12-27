@@ -178,6 +178,11 @@ Native O3 的 LLVM 桥接层通常会禁止已向量化循环再次展开，以�
 标量化简之后，如果 ScalarEvolution 证明最内层循环执行 1 到 8 次且循环体不超过 32 条指令，
 桥接层就解除自己设置的限制，由 LLVM 决定是否展开。循环次数未知或较大时保留原限制。
 
+在 x86-64 基线目标上，Native O3 优化双通道无符号 32 位整数到双精度浮点数的转换。
+LLVM 桥接层将每个输入与高字 `0x43300000` 交织，按 binary64
+解释后精确得到 `2^52 + x`，再减去 `2^52`。该转换对所有 `u32` 都精确，
+沿用原有的 SSE2 基线与两条独立转换链的预算，不开启快速浮点优化。
+
 ## Identity、budgets 与限制
 
 已发布的 0.15.2 compiler 使用 vector cost/proof/budget identity 1/1/1；
@@ -187,8 +192,8 @@ identity 描述 legality evidence，budget identity 描述有界 analysis work�
 reconstruction；它使用 indexed worklist，并将建索引与每条已访问 edge 的工作计入
 `16 * kir_function_units + 64`，最多按 8192 个 function unit 计。Native cache key 包含 cost、proof 和
 完整的确定性 budget identity，因此变更规则后不能复用旧优化 evidence。Native 代码生成的缓存键还区分
-持续执行区间、AArch64 模加累加器、小循环调度和通道间取值不变性检查。KIR v3、公共 CLI、源语法和
-Native/WASM ABI 保持原有契约。
+持续执行区间、AArch64 模加累加器、小循环调度、x86-64 向量转换和通道间取值不变性检查。
+KIR v3、公共 CLI、源语法和 Native/WASM ABI 保持原有契约。
 
 Affine analysis 按 KIR size 限制 work，限制 coefficient term 数量，dependence
 enumeration 耗尽预算就停止。可选的 dead-scalar 识别限制为 128 条 body instructions、

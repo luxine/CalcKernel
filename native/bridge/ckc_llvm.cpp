@@ -19,6 +19,7 @@
 
 #include <llvm-c/Core.h>
 #include <llvm-c/TargetMachine.h>
+#include <llvm/ADT/STLExtras.h>
 #include <llvm/Config/llvm-config.h>
 #include <llvm/ExecutionEngine/JITLink/JITLinkMemoryManager.h>
 #include <llvm/ExecutionEngine/JITLink/JITLink.h>
@@ -45,6 +46,7 @@
 #include <llvm/IR/MDBuilder.h>
 #include <llvm/IR/Metadata.h>
 #include <llvm/IR/Module.h>
+#include <llvm/IR/NoFolder.h>
 #include <llvm/IR/Operator.h>
 #include <llvm/IR/Verifier.h>
 #include <llvm/ADT/SmallVector.h>
@@ -2612,6 +2614,74 @@ void attach_x86_integer_reduction_interleave(
     }
 }
 
+void use_x86_64_baseline_ui_to_fp_spread(llvm::Module &module,
+                                         const CkcLlvmTarget &target) {
+    if (target.value == nullptr ||
+        target.value->getTargetTriple().getArch() != llvm::Triple::x86_64 ||
+        target.value->getTargetCPU() != "x86-64" ||
+        !target.value->getTargetFeatureString().empty() ||
+        target.cpu != "x86-64" || !target.features.empty() ||
+        module.getTargetTriple().str() != target.value->getTargetTriple().str()) {
+        return;
+    }
+
+    llvm::LLVMContext &context = module.getContext();
+    llvm::Type *i32x2 = llvm::FixedVectorType::get(
+        llvm::Type::getInt32Ty(context), 2);
+    llvm::Type *f64x2 = llvm::FixedVectorType::get(
+        llvm::Type::getDoubleTy(context), 2);
+    for (llvm::Function &function : module) {
+        if (function.isDeclaration() || function.empty() ||
+            function.hasFnAttribute(llvm::Attribute::StrictFP)) {
+            continue;
+        }
+        const llvm::Attribute cpu = function.getFnAttribute("target-cpu");
+        const llvm::Attribute features = function.getFnAttribute("target-features");
+        if ((cpu.isStringAttribute() && cpu.getValueAsString() != "x86-64") ||
+            (features.isStringAttribute() && !features.getValueAsString().empty())) {
+            continue;
+        }
+        for (llvm::BasicBlock &block : function) {
+            for (llvm::Instruction &instruction : llvm::make_early_inc_range(block)) {
+                auto *conversion = llvm::dyn_cast<llvm::UIToFPInst>(&instruction);
+                if (conversion == nullptr || conversion->hasNonNeg() ||
+                    conversion->getOperand(0)->getType() != i32x2 ||
+                    conversion->getType() != f64x2) {
+                    continue;
+                }
+                llvm::IRBuilder<llvm::NoFolder> builder(conversion);
+                builder.SetCurrentDebugLocation(conversion->getDebugLoc());
+                llvm::Constant *high_word = llvm::ConstantInt::get(
+                    llvm::Type::getInt32Ty(context), 0x43300000u);
+                llvm::SmallVector<llvm::Constant *, 2> high_words(2, high_word);
+                llvm::Constant *high_pair = llvm::ConstantVector::get(high_words);
+                llvm::SmallVector<int, 4> mask{0, 2, 1, 3};
+                llvm::Value *spread = builder.CreateShuffleVector(
+                    conversion->getOperand(0), high_pair, mask);
+                llvm::Value *as_double = builder.CreateBitCast(spread, f64x2);
+
+                // 2^52 + each uint32 lane is exact; subtracting 2^52
+                // recovers the unsigned integer as a double.
+                llvm::Constant *two_to_52_lane = llvm::ConstantFP::get(
+                    llvm::Type::getDoubleTy(context), 4503599627370496.0);
+                llvm::SmallVector<llvm::Constant *, 2> offsets(2, two_to_52_lane);
+                llvm::Constant *two_to_52 = llvm::ConstantVector::get(offsets);
+                llvm::Instruction *replacement = llvm::cast<llvm::Instruction>(
+                    builder.CreateFSub(as_double, two_to_52));
+                replacement->takeName(conversion);
+                replacement->setDebugLoc(conversion->getDebugLoc());
+                if (llvm::MDNode *fpmath =
+                        conversion->getMetadata(llvm::LLVMContext::MD_fpmath)) {
+                    replacement->setMetadata(llvm::LLVMContext::MD_fpmath,
+                                             fpmath);
+                }
+                conversion->replaceAllUsesWith(replacement);
+                conversion->eraseFromParent();
+            }
+        }
+    }
+}
+
 } // namespace
 
 extern "C" int32_t ckc_llvm_module_optimize(
@@ -2664,6 +2734,10 @@ extern "C" int32_t ckc_llvm_module_optimize(
                                     cgscc_analyses, module_analyses);
         auto pipeline = passes.buildPerModuleDefaultPipeline(level);
         pipeline.run(*module->value, module_analyses);
+
+        if (level == llvm::OptimizationLevel::O3) {
+            use_x86_64_baseline_ui_to_fp_spread(*module->value, *target);
+        }
 
         std::string message;
         llvm::raw_string_ostream stream(message);

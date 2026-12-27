@@ -1375,14 +1375,35 @@ fn vector_loop_simd_cast_and_pure_diamond_should_survive_into_pre_llvm_ir() {
         );
     }
     let context = NativeContext::new().expect("context");
-    let llvm = lower_native_kir_module(&context, &target, &result, &EmitLlvmOptions::default())
+    let verified = lower_native_kir_module(&context, &target, &result, &EmitLlvmOptions::default())
         .expect("lower cast/diamond vector loops")
         .verify()
-        .expect("verify cast/diamond vector loops")
-        .to_ir_string()
-        .expect("cast/diamond LLVM IR");
+        .expect("verify cast/diamond vector loops");
+    let llvm = verified.to_ir_string().expect("cast/diamond LLVM IR");
     for spelling in ["uitofp <2 x i32>", "icmp ult <4 x i32>", "select <4 x i1>"] {
         assert!(llvm.contains(spelling), "missing {spelling}:\n{llvm}");
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    {
+        let optimized = verified
+            .audit()
+            .expect("audit vector facts")
+            .optimize(&target, NativeOptimizationLevel::O3)
+            .expect("optimize baseline cast")
+            .to_ir_string()
+            .expect("optimized cast IR");
+        assert!(
+            optimized.lines().any(|line| {
+                line.contains("shufflevector <2 x i32>")
+                    && line.contains("i32 1127219200")
+                    && line.contains("<i32 0, i32 2, i32 1, i32 3>")
+            }),
+            "{optimized}"
+        );
+        assert!(optimized.contains("fsub <2 x double>"), "{optimized}");
+        assert!(optimized.contains("0x4330000000000000"), "{optimized}");
+        assert!(!has_llvm_fast_math_flags(&optimized), "{optimized}");
     }
 }
 

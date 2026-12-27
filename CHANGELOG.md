@@ -20,6 +20,9 @@ paths.
   eligible modular sums in AArch64 vector registers and allows small fixed
   vector loops to unroll. Native and WebAssembly SIMD128 keep per-iteration
   index values distinct when an expression uses the index as data.
+- Baseline x86-64 O3 lowers eligible unsigned vector conversions to binary64
+  using an exact high-word shuffle and subtraction. The CPU baseline and
+  floating-point requirements are unchanged.
 - Native multiversion builds inline target selection into the cold dispatch
   entry. Concurrent first calls still publish one compatible target. Later
   calls use the cached function pointer.

@@ -667,6 +667,46 @@ fn differential_vector_loop_should_match_o0_for_zero_short_exact_remainder_and_o
         );
     }
 
+    // Exercise the unsigned high bit in both lanes, including offset
+    // input and output buffers and scalar tails. Keep unused output cells as sentinels.
+    let edges = [
+        0,
+        1,
+        (1 << 24) + 1,
+        (1 << 31) - 1,
+        1 << 31,
+        (1 << 31) + 1,
+        u32::MAX - 1,
+        u32::MAX,
+    ];
+    let values = std::array::from_fn::<_, 1026, _>(|i| edges[i % edges.len()]);
+    for offset in [0, 1] {
+        let input = &values[offset..];
+        for len in (0..=33).chain([63, 64, 65, 1023, 1024, 1025]) {
+            for cast in [baseline_cast, vector_cast] {
+                let mut out = [-1.0_f64; 1027];
+                unsafe {
+                    cast(
+                        input.as_ptr().cast_mut(),
+                        input.len() as u32,
+                        out.as_mut_ptr().add(1),
+                        1026,
+                        len,
+                    );
+                }
+                assert_eq!(out[0], -1.0);
+                for (i, &value) in out[1..].iter().enumerate() {
+                    let expected = if i < len as usize {
+                        f64::from(input[i])
+                    } else {
+                        -1.0
+                    };
+                    assert_eq!(value.to_bits(), expected.to_bits(), "len={len}, index={i}");
+                }
+            }
+        }
+    }
+
     type Reduce = unsafe extern "C" fn(*mut u32, u32, u32) -> u32;
     let baseline_sum: Reduce = unsafe { o0.symbol("sum_u32") };
     let vector_sum: Reduce = unsafe { o3.symbol("sum_u32") };

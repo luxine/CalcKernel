@@ -230,6 +230,13 @@ simplification, LLVM may unroll an innermost loop when ScalarEvolution proves
 one to eight trips and the body has at most 32 instructions. Only the bridge's
 own restriction is lifted. Unknown or larger trip counts keep it.
 
+At O3 on the baseline x86-64 target, the LLVM bridge can lower a two-lane
+unsigned 32-bit to binary64 conversion by interleaving each input with the
+high word `0x43300000`. Interpreting the resulting bits as binary64 gives
+`2^52 + x` exactly for every `u32`. Subtracting `2^52` recovers the exact
+value without fast-math flags. This uses the existing SSE2 baseline and
+preserves the two-chain widening-cast budget.
+
 The generic stencil legality and span checker does not make footprint discovery
 generic: the current stencil source exposure still recognizes a bounded 3x3
 interior after boundary peeling. Likewise, normalization and decision-tree
@@ -248,8 +255,8 @@ an indexed worklist and charges index construction and each visited edge against
 include the cost, proof and complete deterministic budget identities, so older
 optimization evidence cannot be reused under changed rules. The Native code
 generation key also distinguishes the sustained-trip window, AArch64 modular
-accumulator, small-loop scheduling and lane-invariance checks. KIR v3, public CLI,
-source syntax and Native/WASM ABI remain unchanged.
+accumulator, small-loop scheduling, x86-64 vector conversion and lane-invariance
+checks. KIR v3, public CLI, source syntax and Native/WASM ABI remain unchanged.
 
 Affine analysis bounds work by KIR size, caps coefficient terms, and stops
 dependence enumeration on exhaustion. Optional dead-scalar recognition is bounded
