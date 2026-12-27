@@ -21,6 +21,14 @@ outputs:
 runs:
   using: composite
   steps:
+    - name: Prepare the Windows ARM64 host toolchain
+      if: runner.os == 'Windows' && inputs.target == 'aarch64-pc-windows-msvc'
+      id: arm64-msvc
+      shell: pwsh
+      env:
+        CKC_RUNNER_ENVIRONMENT: ${{ runner.environment }}
+      run: ./scripts/prepare-windows-arm64-msvc.ps1
+
     - name: Derive manifest-addressed paths
       id: layout
       shell: pwsh
@@ -57,7 +65,7 @@ runs:
       uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830
       with:
         path: ${{ steps.layout.outputs.prefix }}
-        key: ckc-llvm-v3-${{ runner.os }}-${{ runner.arch }}-${{ inputs.target }}-release-${{ steps.layout.outputs.recipe-digest }}
+        key: ckc-llvm-v3-${{ runner.os }}-${{ runner.arch }}-${{ inputs.target }}-release-${{ steps.layout.outputs.recipe-digest }}${{ steps.arm64-msvc.outputs.cache-suffix }}
 
     - name: Restore manifest-addressed Clang oracle prefix
       id: oracle-cache
@@ -65,7 +73,7 @@ runs:
       uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830
       with:
         path: ${{ steps.layout.outputs.oracle-prefix }}
-        key: ckc-llvm-v3-${{ runner.os }}-${{ runner.arch }}-${{ inputs.target }}-oracle-${{ steps.layout.outputs.recipe-digest }}
+        key: ckc-llvm-v3-${{ runner.os }}-${{ runner.arch }}-${{ inputs.target }}-oracle-${{ steps.layout.outputs.recipe-digest }}${{ steps.arm64-msvc.outputs.cache-suffix }}
 
     - name: Download pinned LLVM source on Unix
       if: runner.os != 'Windows' && (steps.cache.outputs.cache-hit != 'true' || (inputs.profile == 'oracle' && steps.oracle-cache.outputs.cache-hit != 'true'))
@@ -94,6 +102,9 @@ runs:
 
     - name: Build pinned LLVM on Windows
       if: runner.os == 'Windows' && steps.cache.outputs.cache-hit != 'true'
+      env:
+        VCToolsVersion: ${{ steps.arm64-msvc.outputs.toolset || env.VCToolsVersion }}
+        CMAKE_PROGRAM_PATH: ${{ steps.arm64-msvc.outputs.program-path || env.CMAKE_PROGRAM_PATH }}
       shell: pwsh
       run: |
         scripts/bootstrap-llvm.ps1 -Archive "${{ steps.layout.outputs.archive }}" -Prefix "${{ steps.layout.outputs.prefix }}" -BuildDir "${{ steps.layout.outputs.build }}" -Target "${{ inputs.target }}" -Profile release
@@ -109,7 +120,7 @@ runs:
       uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830
       with:
         path: ${{ steps.layout.outputs.prefix }}
-        key: ckc-llvm-v3-${{ runner.os }}-${{ runner.arch }}-${{ inputs.target }}-release-${{ steps.layout.outputs.recipe-digest }}
+        key: ckc-llvm-v3-${{ runner.os }}-${{ runner.arch }}-${{ inputs.target }}-release-${{ steps.layout.outputs.recipe-digest }}${{ steps.arm64-msvc.outputs.cache-suffix }}
 
     - name: Build pinned Clang oracle on Unix
       if: runner.os != 'Windows' && inputs.profile == 'oracle' && steps.oracle-cache.outputs.cache-hit != 'true'
@@ -124,6 +135,9 @@ runs:
 
     - name: Build pinned Clang oracle on Windows
       if: runner.os == 'Windows' && inputs.profile == 'oracle' && steps.oracle-cache.outputs.cache-hit != 'true'
+      env:
+        VCToolsVersion: ${{ steps.arm64-msvc.outputs.toolset || env.VCToolsVersion }}
+        CMAKE_PROGRAM_PATH: ${{ steps.arm64-msvc.outputs.program-path || env.CMAKE_PROGRAM_PATH }}
       shell: pwsh
       run: |
         scripts/bootstrap-llvm.ps1 -Archive "${{ steps.layout.outputs.archive }}" -Prefix "${{ steps.layout.outputs.oracle-prefix }}" -BuildDir "${{ steps.layout.outputs.oracle-build }}" -Target "${{ inputs.target }}" -Profile oracle
@@ -140,4 +154,4 @@ runs:
       uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830
       with:
         path: ${{ steps.layout.outputs.oracle-prefix }}
-        key: ckc-llvm-v3-${{ runner.os }}-${{ runner.arch }}-${{ inputs.target }}-oracle-${{ steps.layout.outputs.recipe-digest }}
+        key: ckc-llvm-v3-${{ runner.os }}-${{ runner.arch }}-${{ inputs.target }}-oracle-${{ steps.layout.outputs.recipe-digest }}${{ steps.arm64-msvc.outputs.cache-suffix }}

@@ -229,51 +229,133 @@ fn daily_ci_should_gate_native_integration_and_all_release_hosts() {
     );
 }
 
-#[test]
-fn native_ci_should_scope_the_v143_toolset_to_windows_arm64_bootstrap() {
-    let workflow = read(".github/workflows/ci.yml");
-    let step = workflow
-        .split_once("      - name: Bootstrap pinned host oracle\n")
-        .expect("native host bootstrap")
+fn action_step<'a>(action: &'a str, name: &str) -> &'a str {
+    let marker = format!("    - name: {name}\n");
+    action
+        .split_once(marker.as_str())
+        .unwrap_or_else(|| panic!("missing composite action step {name:?}"))
         .1
-        .split("\n      - ")
+        .split("\n    - name:")
         .next()
-        .unwrap();
-    assert!(step.contains("uses: ./.github/actions/bootstrap-ckc-llvm"));
-    assert!(step.contains("profile: oracle"));
-    assert!(step.contains(
-        "VCToolsVersion: ${{ matrix.target == 'aarch64-pc-windows-msvc' && '14.44.35207' || env.VCToolsVersion }}"
-    ));
-    assert_eq!(workflow.matches("VCToolsVersion:").count(), 1);
+        .expect("step ends at the next composite action step")
 }
 
 #[test]
-fn native_ci_should_supply_matching_atl_only_for_the_windows_arm64_host() {
-    let workflow = read(".github/workflows/ci.yml");
-    let (before, _) = workflow
-        .split_once("      - name: Bootstrap pinned host oracle\n")
-        .expect("native host bootstrap");
-    let (preceding, step) = before
-        .rsplit_once("      - name: ")
-        .expect("ATL preparation");
-    assert!(preceding.contains("  native-hosts:\n"));
-    assert!(step.starts_with("Ensure MSVC v143 ATL for Windows ARM64\n"));
+fn native_ci_windows_arm64_msvc_setup_should_be_scoped_and_hosted_safe() {
+    let action = read(".github/actions/bootstrap-ckc-llvm/action.yml");
+    let script = read("scripts/prepare-windows-arm64-msvc.ps1");
+    let setup = action_step(&action, "Prepare the Windows ARM64 host toolchain");
     for required in [
-        "if: matrix.target == 'aarch64-pc-windows-msvc'",
-        "shell: pwsh",
-        "14.44.35207",
-        "'Microsoft.VisualStudio.Component.VC.14.44.17.14.ATL'",
-        "'Microsoft.VisualStudio.Component.VC.14.44.17.14.ATL.ARM64'",
-        "include/atlbase.h",
-        "lib/arm64/atls.lib",
-        "if (!(Test-AtlComponents)) { throw",
+        "if: runner.os == 'Windows' && inputs.target == 'aarch64-pc-windows-msvc'",
+        "CKC_RUNNER_ENVIRONMENT: ${{ runner.environment }}",
+        "run: ./scripts/prepare-windows-arm64-msvc.ps1",
     ] {
         assert!(
-            step.contains(required),
-            "missing ATL prerequisite {required}"
+            setup.contains(required),
+            "Windows ARM64 setup must require {required:?}"
         );
     }
-    assert_eq!(workflow.matches("VC.14.44.17.14.ATL").count(), 2);
+    for required in [
+        "$env:RUNNER_OS -ne 'Windows'",
+        "$env:RUNNER_ARCH -ne 'ARM64'",
+        "!$env:GITHUB_OUTPUT",
+        "$toolset = '14.44.35207'",
+        "VC/Tools/MSVC/$toolset",
+        "bin/HostARM64/arm64",
+        "Microsoft.VisualStudio.Component.VC.14.44.17.14.ATL",
+        "Microsoft.VisualStudio.Component.VC.14.44.17.14.ATL.ARM64",
+        "include/atlbase.h",
+        "lib/arm64/atls.lib",
+        "if ($env:CKC_RUNNER_ENVIRONMENT -ne 'github-hosted')",
+        "if (!(Test-AtlComponents))",
+        "$setup.ExitCode -notin @(0, 3010)",
+        "Get-FileHash -Algorithm SHA256 -LiteralPath $PSCommandPath",
+    ] {
+        assert!(
+            script.contains(required),
+            "Windows ARM64 setup script must contain {required:?}"
+        );
+    }
+    let hosted_guard = script
+        .find("if ($env:CKC_RUNNER_ENVIRONMENT -ne 'github-hosted')")
+        .expect("self-hosted runners fail before ATL installation");
+    let installer = script.find("Start-Process").expect("hosted ATL installer");
+    assert!(hosted_guard < installer);
+    assert!(script.contains(
+        "throw \"Install MSVC $toolset ATL headers and ARM64 libraries on this runner.\""
+    ));
+    assert!(script.contains(
+        "if (!(Test-AtlComponents)) { throw 'Required v143 ATL headers and ARM64 library are missing' }"
+    ));
+    assert!(!script.contains("GITHUB_ENV"));
+}
+
+#[test]
+fn native_ci_windows_arm64_toolset_and_script_digest_should_key_all_four_llvm_caches() {
+    let action = read(".github/actions/bootstrap-ckc-llvm/action.yml");
+    let script = read("scripts/prepare-windows-arm64-msvc.ps1");
+    let keys = action
+        .lines()
+        .filter(|line| line.trim_start().starts_with("key: ckc-llvm-v3-"))
+        .collect::<Vec<_>>();
+    assert_eq!(
+        keys.len(),
+        4,
+        "release and oracle each restore and save one cache"
+    );
+    for key in &keys {
+        assert!(key.contains("${{ steps.layout.outputs.recipe-digest }}"));
+        assert!(key.contains("${{ steps.arm64-msvc.outputs.cache-suffix }}"));
+    }
+    assert_eq!(
+        keys.iter().filter(|key| key.contains("-release-")).count(),
+        2
+    );
+    assert_eq!(
+        keys.iter().filter(|key| key.contains("-oracle-")).count(),
+        2
+    );
+    assert!(script.contains("toolset=$toolset"));
+    assert!(script.contains("program-path=$programs"));
+    assert!(script.contains("cache-suffix=-msvc-$toolset-cmake-hostarm64-$recipe"));
+    assert!(script.contains("Get-FileHash -Algorithm SHA256 -LiteralPath $PSCommandPath"));
+}
+
+#[test]
+fn native_ci_and_distribution_builds_should_share_arm64_bootstrap() {
+    let action = read(".github/actions/bootstrap-ckc-llvm/action.yml");
+    let ci = read(".github/workflows/ci.yml");
+    let release = read(".github/workflows/native-release.yml");
+    assert!(
+        ci.matches("uses: ./.github/actions/bootstrap-ckc-llvm")
+            .count()
+            >= 2
+    );
+    assert!(
+        release
+            .matches("uses: ./.github/actions/bootstrap-ckc-llvm")
+            .count()
+            >= 2
+    );
+    assert!(ci.contains("runner: windows-11-arm"));
+    assert!(ci.contains("target: aarch64-pc-windows-msvc"));
+    assert!(release.contains("runner: windows-11-arm"));
+    assert!(release.contains("aarch64-pc-windows-msvc"));
+    assert!(!ci.contains("VCToolsVersion:"));
+    assert!(!ci.contains("CMAKE_PROGRAM_PATH:"));
+    assert!(!release.contains("VCToolsVersion:"));
+    assert!(!release.contains("CMAKE_PROGRAM_PATH:"));
+
+    let llvm = action_step(&action, "Build pinned LLVM on Windows");
+    let clang = action_step(&action, "Build pinned Clang oracle on Windows");
+    for (step, profile) in [(&llvm, "release"), (&clang, "oracle")] {
+        assert!(step.contains("if: runner.os == 'Windows'"));
+        assert!(step.contains(&format!("-Profile {profile}")));
+        assert!(step.contains("steps.arm64-msvc.outputs.toolset || env.VCToolsVersion"));
+        assert!(step.contains("steps.arm64-msvc.outputs.program-path || env.CMAKE_PROGRAM_PATH"));
+    }
+    assert_eq!(action.matches("VCToolsVersion:").count(), 2);
+    assert_eq!(action.matches("CMAKE_PROGRAM_PATH:").count(), 2);
 }
 
 #[test]

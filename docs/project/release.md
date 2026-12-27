@@ -78,16 +78,20 @@ objects and their required notices so it can build every supported artifact,
 but generated user artifacts remain self-contained and gain no new external
 runtime dependency.
 
-The Windows ARM64 CI host selects MSVC v143 (14.44.35207) for the LLVM
-bootstrap step. MSVC 14.52.37025 encounters an internal compiler error when
-building Clang 22.1.8 for this target. The selection applies to fresh builds
-within that step. Restored prefixes still undergo the same manifest and object
-checks. The Linux performance jobs use their existing toolchains.
+Windows ARM64 CI and distribution builds use MSVC v143 (14.44.35207) to
+bootstrap LLVM. MSVC 14.52.37025 encounters an internal compiler error when
+building Clang 22.1.8 for this target. For both the `release` and `oracle`
+profiles, CMake runs the native ARM64 compiler and linker. Direct runtime
+compilation still uses the x64-hosted ARM64 compiler from the same toolset.
+The toolchain settings apply only to these two Windows build steps.
 
-Before bootstrapping LLVM, the Windows ARM64 job verifies the matching v143
-ATL headers and ARM64 library. If either is missing, the job installs the
-components on the hosted runner using the Visual Studio Installer. This keeps
-DIA support enabled in LLVM's PDB reader.
+Before restoring either prefix, the shared action checks for the matching
+v143 ATL headers and ARM64 library required by LLVM's DIA-based PDB reader.
+It installs missing ATL components only on GitHub-hosted runners. Each
+Windows ARM64 cache key includes the toolset version, CMake host architecture
+and SHA-256 of the setup script. Both profiles retain their existing manifest
+and object checks. Linux performance jobs keep their existing cache keys and
+toolchains.
 
 If the required parallel Native suite fails on Windows, CI replays each test
 in a separate process and records the case name before it runs. If a native

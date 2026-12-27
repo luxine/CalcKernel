@@ -57,14 +57,16 @@ native-toolchain --locked`。
 Distributed compiler archive 内嵌构建全部受支持 artifact 所需的 private generation/dispatch
 runtime object 与 notice；生成的 user artifact 仍保持 self-contained，不增加外部 runtime dependency。
 
-Windows ARM64 的 CI 主机在引导构建 LLVM 时选用 MSVC v143（14.44.35207）。
+Windows ARM64 的 CI 和分发作业使用 MSVC v143（14.44.35207）引导构建 LLVM。
 MSVC 14.52.37025 为该目标构建 Clang 22.1.8 时会遇到编译器内部错误。
-此选择只对该步骤中新构建的工具链生效。从缓存恢复的工具链仍须通过原有的清单和
-对象校验。Linux 性能作业继续使用各自原有的工具链。
+构建 `release` 和 `oracle` 两种配置时，CMake 均使用原生 ARM64 编译器和链接器。
+脚本直接编译运行时对象时，仍使用同一工具集内运行于 x64 的 ARM64 交叉编译器。
+这些工具链设置仅在上述两个 Windows 构建步骤内生效。
 
-Windows ARM64 作业会在构建 LLVM 前检查配套的 v143 ATL 头文件和 ARM64 库。
-如果缺少其中任一项，作业会在托管运行器上使用 Visual Studio 安装程序补齐组件，
-保留 LLVM 的 PDB 读取器对 DIA 的支持。
+恢复任一缓存前，共用的构建操作会检查 LLVM 的 PDB 读取器使用 DIA 所需的 v143 ATL
+头文件和 ARM64 库。仅在 GitHub 托管的运行器上自动安装缺失的 ATL 组件。
+Windows ARM64 的两种缓存键都包含工具集版本、CMake 所用工具的宿主架构和配置脚本的
+SHA-256。两种配置都保留原有的清单和对象校验。Linux 性能作业的缓存键和工具链保持不变。
 
 Windows 上的必需 Native 并行测试失败后，CI 会在独立进程中逐个重放用例，
 并在启动前记录用例名。如果原生断言在单独重放时复现，即使进程退出，也能从日志中定位触发断言的用例。
