@@ -137,6 +137,11 @@ operations、addresses、alias roots 与 guard premises，不信任候选给出�
 noalias、cost 或 dependence assertion。双方分别重建输入后，可以共享纯
 dependence arithmetic。
 
+对于单位步长循环中的每个操作，检查器会将操作数追溯到原始标量值。向量操作数必须来自
+同一交织分组内对应的加载或计算。循环不变的标量可以只广播一次，供多个分组共享。
+检查器核对原始参数或值的来源，复制常量时还要核对类型和字面值。写入内存的值和归约的
+输入也受这些约束。相互独立的操作可以重新调度。
+
 Checker 验证物化 operation、lane mapping、内存覆盖、predicates、target legality、
 scalar remainder、未修改函数、cost 与 growth。Trial 必须保持原 contract facts、
 eliminated guards、evidence generation 与既有 proof records；新增 proofs 必须

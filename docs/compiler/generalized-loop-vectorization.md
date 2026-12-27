@@ -183,6 +183,14 @@ from the original KIR. It does not trust candidate `safe`, `noalias`, cost or
 dependence assertions. Pure dependence arithmetic can be shared because its
 inputs are reconstructed separately on both sides.
 
+For each operation in a unit-stride loop, the checker traces the operands
+back to the original scalar values. A vector operand must come from the
+corresponding load or operation in the same interleave group. An invariant
+scalar can be broadcast once and shared across groups. Its source must match
+the original parameter or value, including the type and literal for a cloned
+constant. These checks also cover the values written to memory and the input
+to a reduction. Independent operations may be scheduled in a different order.
+
 The checker validates materialized operations, lane mapping, memory coverage,
 predicates, target legality, scalar remainder, untouched functions, cost and
 growth. The trial preserves the original contract facts, eliminated guards,

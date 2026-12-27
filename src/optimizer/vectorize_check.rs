@@ -107,6 +107,605 @@ struct CheckedWasmAffine {
     dead_pure_instructions: BTreeSet<InstructionId>,
 }
 
+/// Source and emitted values used to independently bind every vector operand
+/// back to the scalar loop it replaces.
+struct VectorOperandBindings<'a> {
+    original: &'a crate::KirFunction,
+    candidate: &'a CheckedVectorSource,
+    original_header: &'a crate::KirBlock,
+    original_body: &'a crate::KirBlock,
+    vector_header: &'a crate::KirBlock,
+    vector_body: &'a crate::KirBlock,
+    chunk_starts: &'a [ValueId],
+    body_induction_index: usize,
+    vector_region: crate::VectorRegionId,
+    source_instructions: BTreeMap<InstructionId, &'a KirInstruction>,
+    source_instruction_blocks: BTreeMap<InstructionId, BlockId>,
+    source_definitions: BTreeMap<ValueId, &'a KirInstruction>,
+    source_parameters: BTreeMap<ValueId, (BlockId, usize)>,
+    emitted_instructions: BTreeMap<InstructionId, &'a KirInstruction>,
+    emitted_definitions: BTreeMap<ValueId, &'a KirInstruction>,
+    vector_results: BTreeMap<(ValueId, u8), ValueId>,
+}
+
+impl VectorOperandBindings<'_> {
+    // The scalar body may contain copies and a single diamond. Branch
+    // parameters forward their incoming value. A non-selected merge parameter
+    // must agree with the actual operand on both incoming edges.
+    fn forwarded_sources(&self, source: ValueId) -> Option<(ValueId, Option<ValueId>)> {
+        if let Some(instruction) = self.source_definitions.get(&source)
+            && let KirInstructionKind::Copy { value } = instruction.kind
+            && self
+                .source_instruction_blocks
+                .get(&instruction.id)
+                .is_some_and(|id| self.candidate.scalar_blocks.contains(id))
+        {
+            return Some((value, None));
+        }
+        let diamond = self.candidate.diamond.as_ref()?;
+        let &(block, index) = self.source_parameters.get(&source)?;
+        if block == diamond.then_block || block == diamond.else_block {
+            let KirTerminator::Branch {
+                then_edge,
+                else_edge,
+                ..
+            } = &self.original_body.terminator
+            else {
+                return None;
+            };
+            let edge = [then_edge, else_edge]
+                .into_iter()
+                .find(|edge| edge.target == block)?;
+            return Some((*edge.args.get(index)?, None));
+        }
+        if block != diamond.merge_block || index == diamond.selected_param_index {
+            return None;
+        }
+        let incoming = |block| {
+            let KirTerminator::Jump { edge } = &source_block(self.original, block)?.terminator
+            else {
+                return None;
+            };
+            edge.args.get(index).copied()
+        };
+        Some((
+            incoming(diamond.then_block)?,
+            Some(incoming(diamond.else_block)?),
+        ))
+    }
+
+    fn expected_scalar_parameter(&self, source: ValueId, unroll_index: u8) -> Option<ValueId> {
+        let chunk_start = *self.chunk_starts.get(usize::from(unroll_index))?;
+        if let Some(index) = self
+            .original_header
+            .params
+            .iter()
+            .position(|param| param.value == source)
+        {
+            return Some(if source == self.candidate.induction {
+                chunk_start
+            } else {
+                self.vector_header.params.get(index)?.value
+            });
+        }
+        let index = self
+            .original_body
+            .params
+            .iter()
+            .position(|param| param.value == source)?;
+        if index == self.body_induction_index {
+            return Some(chunk_start);
+        }
+        if let Some(param) = self.vector_body.params.get(index) {
+            return Some(param.value);
+        }
+        // Interleaved bodies omit their redundant body parameters. The
+        // independently verified header-to-body edge supplies their source.
+        let KirTerminator::Branch { then_edge, .. } = &self.original_header.terminator else {
+            return None;
+        };
+        let source_header_value = *then_edge.args.get(index)?;
+        let header_index = self
+            .original_header
+            .params
+            .iter()
+            .position(|param| param.value == source_header_value)?;
+        Some(self.vector_header.params.get(header_index)?.value)
+    }
+
+    fn scalar_source_matches(&self, source: ValueId, actual: ValueId, chunk: u8) -> bool {
+        if let Some(expected) = self.expected_scalar_parameter(source, chunk) {
+            return actual == expected;
+        }
+        // Unchanged values from outside the loop keep their original SSA id.
+        // Cloned constants instead have to agree in both type and literal.
+        if source == actual {
+            return true;
+        }
+        let (Some(before), Some(after)) = (
+            self.source_definitions.get(&source),
+            self.emitted_definitions.get(&actual),
+        ) else {
+            return false;
+        };
+        matches!(
+            before.kind,
+            KirInstructionKind::ConstInt { .. }
+                | KirInstructionKind::ConstFloat { .. }
+                | KirInstructionKind::ConstBool { .. }
+        ) && before.kind == after.kind
+            && matches!((before.results.as_slice(), after.results.as_slice()),
+                ([left], [right]) if left.type_node == right.type_node)
+    }
+
+    fn operand_matches(
+        &self,
+        source: ValueId,
+        actual: ValueId,
+        chunk: u8,
+        lane: KirLaneType,
+    ) -> bool {
+        // Follow only scalar forwarding. Mapped operations already identify
+        // their exact vector result per chunk, regardless of instruction order.
+        // At most two incoming paths can reach this operand in a single diamond.
+        let mut pending = None;
+        let mut source = source;
+        let max_steps = self
+            .source_definitions
+            .len()
+            .saturating_add(self.source_parameters.len())
+            .saturating_add(1)
+            .saturating_mul(2);
+        for _ in 0..max_steps {
+            if let Some(&expected) = self.vector_results.get(&(source, chunk)) {
+                if expected != actual {
+                    return false;
+                }
+            } else if let Some((first, second)) = self.forwarded_sources(source) {
+                if let Some(second) = second
+                    && pending.replace(second).is_some()
+                {
+                    return false;
+                }
+                source = first;
+                continue;
+            } else {
+                let Some(splat) = self.emitted_definitions.get(&actual) else {
+                    return false;
+                };
+                let KirInstructionKind::VectorSplat { scalar, region } = splat.kind else {
+                    return false;
+                };
+                if region != self.vector_region
+                    || !matches!(splat.results.as_slice(), [result] if result.value == actual
+                        && result.type_node == (KirValueType::FixedVector { lane, lanes: self.candidate.vf }))
+                    || !self.scalar_source_matches(source, scalar, chunk)
+                {
+                    return false;
+                }
+            }
+            let Some(next) = pending.take() else {
+                return true;
+            };
+            source = next;
+        }
+        false
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn check_vector_operand_bindings(
+    original: &crate::KirFunction,
+    transformed: &crate::KirFunction,
+    candidate: &CheckedVectorSource,
+    original_header: &crate::KirBlock,
+    original_body: &crate::KirBlock,
+    vector_header: &crate::KirBlock,
+    vector_body: &crate::KirBlock,
+    chunk_starts: &[ValueId],
+    body_induction_index: usize,
+    limit_bound: ValueId,
+    vector_region: crate::VectorRegionId,
+    persistent_add: bool,
+    plan: &VectorizationPlan,
+) -> Result<(), TransactionCheckError> {
+    let malformed = |message: &str| TransactionCheckError::compiler(message);
+    if !plan.broadcast_groups.is_empty() {
+        return Err(malformed(
+            "non-affine vectorization has broadcast memory groups",
+        ));
+    }
+    let mut source_instructions = BTreeMap::new();
+    let mut source_instruction_blocks = BTreeMap::new();
+    let mut source_definitions = BTreeMap::new();
+    let mut source_parameters = BTreeMap::new();
+    for block in &original.blocks {
+        for (index, param) in block.params.iter().enumerate() {
+            if source_parameters
+                .insert(param.value, (block.id, index))
+                .is_some()
+            {
+                return Err(malformed("vector source has duplicate block parameters"));
+            }
+        }
+        for instruction in &block.instructions {
+            if source_instructions
+                .insert(instruction.id, instruction)
+                .is_some()
+            {
+                return Err(malformed(
+                    "vector source has duplicate instruction identities",
+                ));
+            }
+            source_instruction_blocks.insert(instruction.id, block.id);
+            for result in &instruction.results {
+                if source_definitions
+                    .insert(result.value, instruction)
+                    .is_some()
+                {
+                    return Err(malformed("vector source has duplicate SSA definitions"));
+                }
+            }
+        }
+    }
+    let mut emitted_instructions = BTreeMap::new();
+    let mut emitted_definitions = BTreeMap::new();
+    for block in &transformed.blocks {
+        for instruction in &block.instructions {
+            if emitted_instructions
+                .insert(instruction.id, instruction)
+                .is_some()
+            {
+                return Err(malformed(
+                    "vector trial has duplicate instruction identities",
+                ));
+            }
+            for result in &instruction.results {
+                if emitted_definitions
+                    .insert(result.value, instruction)
+                    .is_some()
+                {
+                    return Err(malformed("vector trial has duplicate SSA definitions"));
+                }
+            }
+        }
+    }
+
+    // Bind the scalar result of every ordinary mapped operation and load to
+    // exactly one vector value in the same unrolled chunk. Reduction state
+    // and the diamond's synthetic select have separate source relations.
+    let mut vector_results = BTreeMap::new();
+    for mapping in &plan.operations {
+        if matches!(
+            mapping.operation,
+            KirProfileOperation::Select
+                | KirProfileOperation::ReduceAdd
+                | KirProfileOperation::ReduceMultiply
+        ) {
+            continue;
+        }
+        let scalar = source_instructions
+            .get(&mapping.scalar)
+            .ok_or_else(|| malformed("vector source operation disappeared"))?;
+        let emitted = emitted_instructions
+            .get(&mapping.vector)
+            .ok_or_else(|| malformed("mapped vector operation disappeared"))?;
+        let [source_result] = scalar.results.as_slice() else {
+            return Err(malformed(
+                "mapped scalar operation has an unexpected result count",
+            ));
+        };
+        let [emitted_result] = emitted.results.as_slice() else {
+            return Err(malformed(
+                "mapped vector operation has an unexpected result count",
+            ));
+        };
+        if vector_results
+            .insert(
+                (source_result.value, mapping.unroll_index),
+                emitted_result.value,
+            )
+            .is_some()
+        {
+            return Err(malformed("vector source result has duplicate UF mappings"));
+        }
+    }
+    let mut memory_targets = BTreeSet::new();
+    for group in &plan.memory_groups {
+        if group.unroll_index >= candidate.uf || !memory_targets.insert(group.vector_instruction) {
+            return Err(malformed(
+                "vector memory instruction is duplicated or outside its UF",
+            ));
+        }
+        if plan
+            .operations
+            .iter()
+            .any(|mapping| mapping.vector == group.vector_instruction)
+        {
+            return Err(malformed("vector memory and operation mappings overlap"));
+        }
+        let [scalar_id] = group.scalar_instructions.as_slice() else {
+            return Err(malformed("vector memory group is not singular"));
+        };
+        let scalar = source_instructions
+            .get(scalar_id)
+            .ok_or_else(|| malformed("vector memory source disappeared"))?;
+        if matches!(scalar.kind, KirInstructionKind::Load { .. }) {
+            let emitted = emitted_instructions
+                .get(&group.vector_instruction)
+                .ok_or_else(|| malformed("mapped vector load disappeared"))?;
+            let [source_result] = scalar.results.as_slice() else {
+                return Err(malformed(
+                    "mapped scalar load has an unexpected result count",
+                ));
+            };
+            let [emitted_result] = emitted.results.as_slice() else {
+                return Err(malformed(
+                    "mapped vector load has an unexpected result count",
+                ));
+            };
+            if vector_results
+                .insert(
+                    (source_result.value, group.unroll_index),
+                    emitted_result.value,
+                )
+                .is_some()
+            {
+                return Err(malformed("vector load source has duplicate UF mappings"));
+            }
+        }
+    }
+    if let Some(diamond) = &candidate.diamond {
+        let selected = source_block(original, diamond.merge_block)
+            .and_then(|block| block.params.get(diamond.selected_param_index))
+            .ok_or_else(|| malformed("vector diamond selected source disappeared"))?;
+        for mapping in plan
+            .operations
+            .iter()
+            .filter(|mapping| mapping.operation == KirProfileOperation::Select)
+        {
+            let emitted = emitted_instructions
+                .get(&mapping.vector)
+                .ok_or_else(|| malformed("mapped vector select disappeared"))?;
+            let [result] = emitted.results.as_slice() else {
+                return Err(malformed(
+                    "mapped vector select has an unexpected result count",
+                ));
+            };
+            if vector_results
+                .insert((selected.value, mapping.unroll_index), result.value)
+                .is_some()
+            {
+                return Err(malformed(
+                    "selected scalar result has duplicate vector mappings",
+                ));
+            }
+        }
+    }
+    let bindings = VectorOperandBindings {
+        original,
+        candidate,
+        original_header,
+        original_body,
+        vector_header,
+        vector_body,
+        chunk_starts,
+        body_induction_index,
+        vector_region,
+        source_instructions,
+        source_instruction_blocks,
+        source_definitions,
+        source_parameters,
+        emitted_instructions,
+        emitted_definitions,
+        vector_results,
+    };
+    let operand_matches = |source, actual, unroll_index, lane| {
+        bindings.operand_matches(source, actual, unroll_index, lane)
+    };
+    for mapping in &plan.operations {
+        let source = bindings
+            .source_instructions
+            .get(&mapping.scalar)
+            .ok_or_else(|| malformed("vector source operation disappeared"))?;
+        let emitted = bindings
+            .emitted_instructions
+            .get(&mapping.vector)
+            .ok_or_else(|| malformed("mapped vector operation disappeared"))?;
+        if mapping.operation == KirProfileOperation::Select {
+            let diamond = candidate
+                .diamond
+                .as_ref()
+                .ok_or_else(|| malformed("vector select has no scalar diamond source"))?;
+            let KirInstructionKind::VectorSelect {
+                mask,
+                when_true,
+                when_false,
+                ..
+            } = emitted.kind
+            else {
+                return Err(malformed(
+                    "mapped vector select has the wrong instruction kind",
+                ));
+            };
+            let condition = bindings
+                .source_instructions
+                .get(&diamond.condition_instruction)
+                .and_then(|instruction| instruction.results.first())
+                .map(|result| result.value)
+                .ok_or_else(|| malformed("vector diamond comparison result disappeared"))?;
+            let then_block = source_block(original, diamond.then_block)
+                .ok_or_else(|| malformed("vector diamond then arm disappeared"))?;
+            let else_block = source_block(original, diamond.else_block)
+                .ok_or_else(|| malformed("vector diamond else arm disappeared"))?;
+            let KirTerminator::Jump { edge: then_edge } = &then_block.terminator else {
+                return Err(malformed("vector diamond then arm no longer reconverges"));
+            };
+            let KirTerminator::Jump { edge: else_edge } = &else_block.terminator else {
+                return Err(malformed("vector diamond else arm no longer reconverges"));
+            };
+            let Some(then_source) = then_edge.args.get(diamond.selected_param_index).copied()
+            else {
+                return Err(malformed("vector diamond then value disappeared"));
+            };
+            let Some(else_source) = else_edge.args.get(diamond.selected_param_index).copied()
+            else {
+                return Err(malformed("vector diamond else value disappeared"));
+            };
+            if bindings
+                .vector_results
+                .get(&(condition, mapping.unroll_index))
+                != Some(&mask)
+                || !operand_matches(
+                    then_source,
+                    when_true,
+                    mapping.unroll_index,
+                    mapping.lane_type,
+                )
+                || !operand_matches(
+                    else_source,
+                    when_false,
+                    mapping.unroll_index,
+                    mapping.lane_type,
+                )
+            {
+                return Err(malformed(
+                    "vector select operands do not match their source arms",
+                ));
+            }
+            continue;
+        }
+        if matches!(
+            mapping.operation,
+            KirProfileOperation::ReduceAdd | KirProfileOperation::ReduceMultiply
+        ) {
+            let reduction = candidate
+                .reduction
+                .as_ref()
+                .filter(|reduction| reduction.instruction == mapping.scalar)
+                .ok_or_else(|| malformed("vector reduction source is missing"))?;
+            let KirInstructionKind::Binary { left, right, .. } = source.kind else {
+                return Err(malformed(
+                    "vector reduction scalar recurrence changed shape",
+                ));
+            };
+            let lane_source = if left == reduction.body_value {
+                right
+            } else if right == reduction.body_value {
+                left
+            } else {
+                return Err(malformed("vector reduction scalar seed is missing"));
+            };
+            if persistent_add {
+                let KirInstructionKind::VectorBinary { right, .. } = emitted.kind else {
+                    return Err(malformed(
+                        "persistent vector reduction update changed shape",
+                    ));
+                };
+                if !operand_matches(lane_source, right, mapping.unroll_index, mapping.lane_type) {
+                    return Err(malformed("persistent reduction lane source is false"));
+                }
+            } else {
+                let KirInstructionKind::VectorReduce { vector, .. } = emitted.kind else {
+                    return Err(malformed("vector reduction changed instruction kind"));
+                };
+                if !operand_matches(lane_source, vector, mapping.unroll_index, mapping.lane_type) {
+                    return Err(malformed("vector reduction lane source is false"));
+                }
+            }
+            continue;
+        }
+        let bound = |source, actual| {
+            operand_matches(source, actual, mapping.unroll_index, mapping.lane_type)
+        };
+        let matches = match (&source.kind, &emitted.kind) {
+            (
+                KirInstructionKind::Binary { left, right, .. },
+                KirInstructionKind::VectorBinary {
+                    left: x, right: y, ..
+                },
+            )
+            | (
+                KirInstructionKind::Compare { left, right, .. },
+                KirInstructionKind::VectorCompare {
+                    left: x, right: y, ..
+                },
+            ) => bound(*left, *x) && bound(*right, *y),
+            (
+                KirInstructionKind::Unary { operand, .. },
+                KirInstructionKind::VectorUnary {
+                    operand: actual, ..
+                },
+            )
+            | (
+                KirInstructionKind::Cast { value: operand, .. },
+                KirInstructionKind::VectorCast { value: actual, .. },
+            ) => bound(*operand, *actual),
+            _ => return Err(malformed("vector operand source shape is unsupported")),
+        };
+        if !matches {
+            return Err(malformed("vector operand does not match its scalar source"));
+        }
+    }
+    for group in &plan.memory_groups {
+        let [scalar_id] = group.scalar_instructions.as_slice() else {
+            return Err(malformed("vector memory group is not singular"));
+        };
+        let source = bindings
+            .source_instructions
+            .get(scalar_id)
+            .ok_or_else(|| malformed("vector memory source disappeared"))?;
+        let expected = candidate
+            .accesses
+            .iter()
+            .find(|access| access.instruction == *scalar_id)
+            .ok_or_else(|| malformed("vector memory access source is missing"))?;
+        let emitted = bindings
+            .emitted_instructions
+            .get(&group.vector_instruction)
+            .ok_or_else(|| malformed("mapped vector memory instruction disappeared"))?;
+        let access = match &emitted.kind {
+            KirInstructionKind::VectorLoad { access, .. }
+            | KirInstructionKind::VectorStore { access, .. } => access,
+            _ => {
+                return Err(malformed(
+                    "vector memory group has a non-memory instruction",
+                ));
+            }
+        };
+        let Some((lane, bytes)) = memory_lane_and_bytes(source) else {
+            return Err(malformed("vector scalar memory type is unsupported"));
+        };
+        if access.slice != expected.base
+            || chunk_starts.get(usize::from(group.unroll_index)).copied() != Some(access.start)
+            || access.end != limit_bound
+            || access.lane != lane
+            || access.lanes != candidate.vf
+            || access.byte_footprint != bytes.saturating_mul(u32::from(candidate.vf))
+        {
+            return Err(malformed(
+                "vector memory footprint or source address is false",
+            ));
+        }
+        match (&source.kind, &emitted.kind) {
+            (KirInstructionKind::Load { .. }, KirInstructionKind::VectorLoad { .. }) => {}
+            (
+                KirInstructionKind::Store { value, .. },
+                KirInstructionKind::VectorStore {
+                    value: vector_value,
+                    ..
+                },
+            ) if operand_matches(*value, *vector_value, group.unroll_index, lane) => {}
+            _ => {
+                return Err(malformed(
+                    "vector store payload or memory operation is false",
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
 fn is_wasm_affine_plan(plan: &VectorizationPlan) -> bool {
     !plan.broadcast_groups.is_empty()
         || plan
@@ -256,6 +855,19 @@ pub fn check_vectorization_trial_independently(
         || transformed.initial_memory != original.initial_memory
     {
         return compiler("vector trial changed target function ABI or memory metadata");
+    }
+    let expected_block_count = original
+        .blocks
+        .len()
+        .saturating_add(2 + usize::from(persistent_add));
+    if transformed.blocks.len() != expected_block_count
+        || original
+            .blocks
+            .iter()
+            .zip(&transformed.blocks)
+            .any(|(before, after)| before.id != candidate.preheader && before != after)
+    {
+        return compiler("vector trial changed an unrelated scalar block");
     }
     for source in pre_state
         .module()
@@ -1170,6 +1782,23 @@ pub fn check_vectorization_trial_independently(
         ) {
             return compiler("vector memory instruction kind is false");
         }
+    }
+    if candidate.affine.is_none() {
+        check_vector_operand_bindings(
+            original,
+            transformed,
+            &candidate,
+            original_header,
+            original_body,
+            vector_header,
+            vector_body,
+            chunk_starts.as_slice(),
+            body_induction_index,
+            limit_bound,
+            region.id,
+            persistent_add,
+            plan,
+        )?;
     }
     if let Some(affine) = &candidate.affine {
         if candidate.uf > 1 {

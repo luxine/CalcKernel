@@ -3858,3 +3858,154 @@ export fn product(a: slice<u32>, n: u32, seed: u32) -> u32 {
         "accepted partial product broadcast"
     );
 }
+
+fn assert_vector_arithmetic_inputs(pre: &KirVerifiedProgramState, uf: u8) {
+    use calckernel::KirInstructionKind as Kind;
+
+    let candidate = discover_vectorization_candidates(pre)
+        .candidates
+        .into_iter()
+        .find(|candidate| candidate.vf == 4 && candidate.uf == uf)
+        .expect("VF4 arithmetic candidate");
+    assert_eq!(candidate.reduction.is_some(), uf == 1);
+    let prepared = prepare_vectorization_trial(pre, &candidate).expect("arithmetic trial");
+    let check = |trial: &KirVerifiedProgramState| {
+        let validation = validate_kir_module(trial.module());
+        assert!(validation.errors.is_empty(), "{:?}", validation.errors);
+        check_vectorization_trial_independently(pre, trial, &prepared.plan, &prepared.charge)
+    };
+    assert_eq!(check(&prepared.trial), Ok(()));
+
+    let index = pre
+        .module()
+        .functions
+        .iter()
+        .position(|function| function.id == candidate.function)
+        .unwrap();
+    let header = pre.module().functions[index]
+        .blocks
+        .iter()
+        .find(|block| block.id == candidate.header)
+        .unwrap();
+    let bound_value = header
+        .instructions
+        .iter()
+        .find_map(|i| match i.kind {
+            Kind::Compare { left, right, .. } if left == candidate.induction => Some(right),
+            _ => None,
+        })
+        .expect("loop condition");
+    let bound = header
+        .params
+        .iter()
+        .position(|param| param.value == bound_value)
+        .expect("forwarded loop bound");
+    let blocks = &prepared.trial.module().functions[index].blocks;
+    let body = blocks
+        .iter()
+        .position(|b| b.label == "loop_simd_body")
+        .unwrap();
+    let header = blocks
+        .iter()
+        .find(|b| b.label == "loop_simd_header")
+        .unwrap();
+    let n = header.params[bound].value;
+    let instructions = &blocks[body].instructions;
+    let (broadcast, scalar) = instructions
+        .iter()
+        .enumerate()
+        .find_map(|(i, inst)| {
+            if let Kind::VectorSplat { scalar, .. } = inst.kind {
+                Some((i, scalar))
+            } else {
+                None
+            }
+        })
+        .expect("broadcast of the constant offset");
+    let constant = instructions
+        .iter()
+        .position(|inst| inst.results.iter().any(|r| r.value == scalar))
+        .expect("local constant");
+    let addition = instructions.iter().position(|inst| matches!(inst.kind, Kind::VectorBinary {right, ..} if right == instructions[broadcast].results[0].value))
+        .expect("addition with the broadcast offset");
+
+    let mut wrong_offset = prepared.trial.clone();
+    let Kind::ConstInt { value } =
+        &mut wrong_offset.module_mut().functions[index].blocks[body].instructions[constant].kind
+    else {
+        panic!("expected an integer offset")
+    };
+    assert_eq!(value, "7");
+    *value = "17".to_owned();
+    assert!(
+        check(&wrong_offset).is_err(),
+        "different numerical constant"
+    );
+
+    let mut wrong_parameter = prepared.trial.clone();
+    let Kind::VectorSplat { scalar, .. } =
+        &mut wrong_parameter.module_mut().functions[index].blocks[body].instructions[broadcast]
+            .kind
+    else {
+        unreachable!()
+    };
+    *scalar = n;
+    assert!(
+        check(&wrong_parameter).is_err(),
+        "loop bound used as offset"
+    );
+
+    let mut wrong_sum = prepared.trial.clone();
+    let Kind::VectorBinary { left, right, .. } =
+        &mut wrong_sum.module_mut().functions[index].blocks[body].instructions[addition].kind
+    else {
+        unreachable!()
+    };
+    *right = *left;
+    assert!(
+        check(&wrong_sum).is_err(),
+        "doubled input instead of adding offset"
+    );
+
+    if uf > 1 {
+        let mut repeated = prepared.trial.clone();
+        let mut stores = repeated.module_mut().functions[index].blocks[body]
+            .instructions
+            .iter_mut()
+            .filter_map(|instruction| match &mut instruction.kind {
+                Kind::VectorStore { value, .. } => Some(value),
+                _ => None,
+            });
+        let first = *stores.next().unwrap();
+        let second = stores.next().unwrap();
+        assert_ne!(first, *second);
+        *second = first;
+        assert!(check(&repeated).is_err(), "repeated the first vector group");
+    }
+}
+
+#[test]
+fn vector_checker_should_bind_interleaved_map_inputs() {
+    let (pre, _) = map_state_with_profile(
+        INTERLEAVE_MAP,
+        native_profile_with_interleave(KirConsumer::NativeLibrary, 4),
+    );
+    assert_vector_arithmetic_inputs(&pre, 2);
+}
+
+#[test]
+fn vector_checker_should_bind_persistent_add_inputs() {
+    let (pre, _) = map_state(
+        r#"
+export unsafe fn sum(a: slice<u32>, n: u32, seed: u32) -> u32
+contract { requires n <= a.len; effects read(a); }
+{
+  let i: u32 = 0;
+  let total: u32 = seed * 2 + n * 3 + (seed * 5 + n * 13) * (n * 17 + seed);
+  while i < n { total = total + (a[i] + 7); i = i + 1; }
+  return total;
+}
+"#,
+    );
+    assert_vector_arithmetic_inputs(&pre, 1);
+}
