@@ -26,16 +26,39 @@ pub(super) fn remove_dead_block_parameters(
 ) -> bool {
     // Only pre-proof CFG canonicalization calls this transform. Instructions and
     // Memory SSA stay intact, so every instruction operand remains a liveness root.
+    if function.blocks.iter().all(|block| block.params.is_empty()) {
+        return false;
+    }
     let blocks = function
         .blocks
         .iter()
-        .map(|block| (block.id, block))
+        .enumerate()
+        .map(|(index, block)| (block.id, index))
         .collect::<HashMap<_, _>>();
     if blocks.len() != function.blocks.len() {
         return false;
     }
+    // Maintain one edge list per block. A live parameter can read the
+    // corresponding argument of every incoming edge by its checked slot.
+    let mut incoming = vec![Vec::new(); function.blocks.len()];
+    let mut slots = HashMap::new();
+    for (block_index, block) in function.blocks.iter().enumerate() {
+        for (index, param) in block.params.iter().enumerate() {
+            if slots.insert(param.value, (block_index, index)).is_some() {
+                return false;
+            }
+        }
+        for edge in edges(&block.terminator) {
+            let Some(&target) = blocks.get(&edge.target) else {
+                return false;
+            };
+            if edge.args.len() != function.blocks[target].params.len() {
+                return false;
+            }
+            incoming[target].push(edge.args.as_slice());
+        }
+    }
     let mut live = protected.clone();
-    let mut incoming = HashMap::<ValueId, Vec<ValueId>>::new();
     for region in &function.regions {
         match region.origin {
             KirMemoryRegionOrigin::Conservative => {}
@@ -51,7 +74,9 @@ pub(super) fn remove_dead_block_parameters(
     }
     for block in &function.blocks {
         for instruction in &block.instructions {
-            live.extend(super::dce::instruction_uses(instruction));
+            crate::optimizer::analysis::visit_instruction_uses(instruction, &mut |value| {
+                live.insert(value);
+            });
         }
         match &block.terminator {
             KirTerminator::Return { value, .. } => live.extend(value),
@@ -60,24 +85,12 @@ pub(super) fn remove_dead_block_parameters(
             }
             KirTerminator::Jump { .. } => {}
         }
-        for edge in edges(&block.terminator) {
-            let Some(target) = blocks.get(&edge.target) else {
-                return false;
-            };
-            if edge.args.len() != target.params.len() {
-                return false;
-            }
-            for (param, argument) in target.params.iter().zip(&edge.args) {
-                incoming.entry(param.value).or_default().push(*argument);
-            }
-        }
     }
     let mut pending = live.iter().copied().collect::<Vec<_>>();
-    // Follow every incoming arm, including parallel edges. A phi-only cycle is
-    // removable only when no instruction, terminator, metadata or contract roots it.
     while let Some(value) = pending.pop() {
-        if let Some(arguments) = incoming.get(&value) {
-            for &argument in arguments {
+        if let Some(&(target, index)) = slots.get(&value) {
+            for args in &incoming[target] {
+                let argument = args[index];
                 if live.insert(argument) {
                     pending.push(argument);
                 }

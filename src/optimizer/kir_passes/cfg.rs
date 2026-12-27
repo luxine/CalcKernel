@@ -5,7 +5,7 @@ use crate::{
     KirModule, KirTerminator, ValueId,
 };
 
-use super::dce::instruction_uses;
+use crate::optimizer::analysis::visit_instruction_uses;
 
 pub(crate) fn run_cfg_canonicalize(
     module: &mut KirModule,
@@ -62,7 +62,7 @@ pub(crate) fn run_cfg_canonicalize(
                     .params
                     .iter()
                     .any(|param| param.value == condition)
-                    .then_some((block.id, block.clone()))
+                    .then(|| (block.id, block.clone()))
             })
             .filter(|(_, block)| !has_nonlocal_parameter_uses(function, block, &protected))
             .collect::<BTreeMap<_, _>>();
@@ -275,6 +275,9 @@ fn thread_constant_branch_edge(
     cyclic: &BTreeSet<crate::BlockId>,
     constants: &BTreeMap<ValueId, bool>,
 ) -> bool {
+    if !branches.contains_key(&edge.target) || cyclic.contains(&edge.target) {
+        return false;
+    }
     let original = edge.clone();
     let mut visited = BTreeSet::new();
     for _ in 0..branches.len() {
@@ -353,13 +356,12 @@ fn has_nonlocal_parameter_uses(
     }
     for block in function.blocks.iter().filter(|block| block.id != bridge.id) {
         if block.instructions.iter().any(|instruction| {
-            instruction_uses(instruction)
-                .iter()
-                .any(|value| values.contains(value))
-                || instruction
-                    .memory
-                    .as_ref()
-                    .is_some_and(|memory| memories.contains(&memory.input))
+            let mut used = false;
+            visit_instruction_uses(instruction, &mut |value| used |= values.contains(&value));
+            used || instruction
+                .memory
+                .as_ref()
+                .is_some_and(|memory| memories.contains(&memory.input))
         }) {
             return true;
         }
