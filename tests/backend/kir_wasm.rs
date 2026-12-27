@@ -568,6 +568,54 @@ fn kir_wasm_simd128_u32_map_should_emit_i32x4_and_run_modular_lanes() {
 }
 
 #[test]
+fn kir_wasm_simd128_keeps_distinct_induction_values_in_arithmetic() {
+    const SOURCE: &str = r#"
+        export unsafe fn scale(a: slice<u32>, out: slice<u32>, n: u32) -> void
+        contract {
+          requires n <= a.len && n <= out.len;
+          requires noalias(a, out);
+          effects read(a), write(out);
+        } {
+          let i: u32 = 0;
+          while i < n { out[i] = a[i] * i; i = i + 1; }
+        }
+
+        export unsafe fn fill_affine(out: slice<f64>, n: u32) -> void
+        contract { requires n <= out.len; effects write(out); } {
+          let i: u32 = 0;
+          while i < n { out[i] = u32_to_f64(i); i = i + 1; }
+        }
+    "#;
+    let optimized =
+        optimized_simd128_kir(SOURCE, KirWasmFeatures::Simd128, KirOptimizationLevel::O3);
+    let module = optimized.artifact.expect("verified indexed map");
+    let wasm = emit_wasm_kir_module(&module, EmitWasmOptions { opt_level: 3 }).expect("WASM map");
+    run_wasm(
+        &wasm,
+        r#"
+        import fs from "node:fs";
+        import assert from "node:assert/strict";
+        const { instance } = await WebAssembly.instantiate(fs.readFileSync(process.argv[2]), {});
+        const { memory, scale, fill_affine } = instance.exports;
+        const a = new Uint32Array(memory.buffer, 1024, 64);
+        const out = new Uint32Array(memory.buffer, 2048, 64);
+        const indices = new Float64Array(memory.buffer, 3072, 64);
+        for (let i = 0; i < a.length; ++i) a[i] = (0xffffffff - 2 * i) >>> 0;
+        for (const n of [0, 1, 3, 4, 5, 8, 9, 16, 33]) {
+          out.fill(42);
+          indices.fill(-1);
+          scale(a.byteOffset, n, out.byteOffset, n, n);
+          fill_affine(indices.byteOffset, n, n);
+          for (let i = 0; i < out.length; ++i) {
+            assert.equal(out[i], i < n ? Math.imul(a[i], i) >>> 0 : 42);
+            assert.equal(indices[i], i < n ? i : -1);
+          }
+        }
+    "#,
+    );
+}
+
+#[test]
 fn kir_wasm_simd128_unknown_alias_map_should_emit_runtime_version_predicate() {
     const SOURCE: &str = include_str!("../../examples/wasm/alias_map.ck");
     let optimized =

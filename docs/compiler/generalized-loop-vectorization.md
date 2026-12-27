@@ -68,6 +68,16 @@ epilogue, cost, growth and proof roots. Existing modular integer reductions and
 pure comparison/selection use the same plan family. Strict floating reductions
 remain unavailable because reassociation would change source rounding.
 
+A scalar broadcast must have the same value in every lane. An induction
+variable can address consecutive elements, but using it as data, as in
+`out[i] = a[i] * i`, requires a distinct value per lane. A loop that would
+broadcast the index or its next value falls back to scalar KIR. The checker
+also verifies that other loop-carried values preserve their state across
+vector groups, including values observed only after the loop. Both per-group
+and persistent integer reductions require the previous accumulator to be used
+only in the reduction update. Reading a partial sum or product in another
+expression or storing it during an iteration keeps the scalar recurrence.
+
 For eligible unchecked `i32` and `u32` sums, AArch64 Native and WebAssembly
 SIMD128 can carry a four-lane accumulator with interleave factor one. Each
 lane starts at zero. The vector exit folds the lanes and adds the original
@@ -225,7 +235,7 @@ an indexed worklist and charges index construction and each visited edge against
 include the cost, proof and complete deterministic budget identities, so older
 optimization evidence cannot be reused under changed rules. The Native code
 generation key also distinguishes the sustained-trip window, AArch64 modular
-accumulator and small-loop scheduling policies. KIR v3, public CLI,
+accumulator, small-loop scheduling and lane-invariance checks. KIR v3, public CLI,
 source syntax and Native/WASM ABI remain unchanged.
 
 Affine analysis bounds work by KIR size, caps coefficient terms, and stops

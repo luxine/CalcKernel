@@ -16,6 +16,10 @@ paths.
   unknown trip information, actual scalar tails, target costs, and structural
   code growth. Profile estimates can affect profitability but do not establish
   legality. Independent checking validates each materialized candidate.
+- Native O3 considers sustained execution when choosing vector widths, carries
+  eligible modular sums in AArch64 vector registers and allows small fixed
+  vector loops to unroll. Native and WebAssembly SIMD128 keep per-iteration
+  index values distinct when an expression uses the index as data.
 - Supported matrix-column and normalization paths reuse checked vector
   machinery. Stencil legality uses the shared checker while source exposure
   remains limited to the supported 3x3 interior. Unsupported access patterns

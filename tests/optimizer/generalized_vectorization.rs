@@ -279,11 +279,16 @@ contract {
 {
   let i: u32 = 0;
   while i < n {
-    out[i] = u32_to_f64(i);
+    out[i] = u32_to_f64(n);
     i = i + 1;
   }
 }
 "#;
+    // The bound is uniform. The corresponding index conversion would need
+    // a distinct scalar per lane, even with a valid slice range guard.
+    let indexed = source.replace("u32_to_f64(n)", "u32_to_f64(i)");
+    let unsupported = discover_vectorization_candidates(&wasm_state(&indexed));
+    assert!(unsupported.candidates.is_empty(), "{unsupported:#?}");
     let state = wasm_state(source);
     let discovery = discover_vectorization_candidates(&state);
     let candidate = discovery

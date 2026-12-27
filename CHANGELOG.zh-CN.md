@@ -12,6 +12,9 @@
 - 候选选择综合 exact、proven-bounded、profile-estimated 或 unknown trip 信息、实际标量尾部、
   目标成本与结构性代码增长。Profile estimate 可以影响收益判断，但不能建立合法性；每个生成的
   候选都会经过独立检查。
+- Native O3 在选择向量宽度时考虑循环持续执行的成本，在 AArch64 上用向量寄存器累加符合
+  条件的模整数和，并允许展开较短的定长向量循环。表达式把索引用作数据时，Native 和
+  WebAssembly SIMD128 都保留每次迭代各自的索引值。
 - 受支持的矩阵列与 normalization 路径复用经过检查的向量化机制。Stencil 合法性使用共享检查器，
   但源码暴露仍限制在支持的 3x3 interior。其他不支持的访问形态和操作继续使用标量执行。
 - 保持严格浮点顺序、整数行为、checked failure 顺序、runtime guard 和标量回退。源语言语法、CLI、

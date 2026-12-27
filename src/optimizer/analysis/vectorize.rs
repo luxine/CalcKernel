@@ -11,6 +11,7 @@ use crate::{
     WasmRangeCount, WasmSliceRangeRequirement,
 };
 
+use super::loop_access::{AffineAnalysisBudget, ForwardingIndex, forwarding_leaves_until};
 use super::{
     AffineMemoryAccess, AliasKind, DependenceRelation, DependenceWrapFacts, IndexWrapProof,
     IntegerType, analyze_affine_loop_accesses, analyze_canonical_loops_for_discovery,
@@ -567,6 +568,15 @@ fn discover_one(
         return Err("vector-loop-has-multiple-reductions".to_string());
     }
     let reduction = reductions.pop();
+    if reduction.is_some()
+        && matches!(
+            state.module().profile.target_identity(),
+            KirTargetIdentity::Native { triple } if triple.starts_with("x86_64-")
+        )
+    {
+        return Err("x86-horizontal-reduction-deferred-to-native-loop-vectorizer".to_string());
+    }
+
     let native_persistent_add = !wasm_simd128_consumer
         && reduction.as_ref().is_some_and(|reduction| {
             super::super::vector_plan::uses_persistent_modular_i32_add(
@@ -577,9 +587,7 @@ fn discover_one(
                 reduction.lane_type,
             )
         });
-    if (wasm_simd128_consumer || native_persistent_add)
-        && let Some(reduction) = reduction.as_ref()
-    {
+    if let Some(reduction) = reduction.as_ref() {
         // Neither per-chunk folds nor persistent vector accumulators preserve
         // every scalar partial result. Reject any observable intermediate sum
         // or product, even when the final update resembles a modular reduction.
@@ -670,15 +678,15 @@ fn discover_one(
             }
         }
     }
-    if reduction.is_some()
-        && matches!(
-            state.module().profile.target_identity(),
-            KirTargetIdentity::Native { triple } if triple.starts_with("x86_64-")
-        )
-    {
-        return Err("x86-horizontal-reduction-deferred-to-native-loop-vectorizer".to_string());
+    if !vector_loop_state_is_forwarded(
+        function,
+        header_block,
+        latch_block,
+        induction.value,
+        reduction.as_ref(),
+    ) {
+        return Err("vector-loop-changes-unsupported-carried-scalar-state".to_string());
     }
-
     if wasm_affine.is_some() && (shape.diamond.is_some() || reduction.is_some()) {
         return Err("wasm-affine-loop-has-diamond-or-reduction".to_string());
     }
@@ -786,6 +794,22 @@ fn discover_one(
         shape.diamond.as_ref(),
         reduction.as_ref(),
     );
+    if !splat_inputs.is_empty() {
+        let varying_values = iteration_varying_values(
+            function,
+            descriptor.header,
+            &shape.scalar_blocks,
+            induction.value,
+            induction_update_value,
+        )
+        .ok_or_else(|| "vector-loop-iteration-dependence-analysis-incomplete".to_string())?;
+        if splat_inputs
+            .iter()
+            .any(|(value, _)| varying_values.contains(value))
+        {
+            return Err("vector-loop-splats-iteration-varying-value".to_string());
+        }
+    }
     let needs_splat = !splat_inputs.is_empty()
         || wasm_affine.as_ref().is_some_and(|affine| {
             affine
@@ -3153,6 +3177,108 @@ fn vector_splat_inputs(
         }
     }
     splats
+}
+
+// Follow the loop index through scalar operations and forwarded block arguments.
+// A vectorized load uses the index for addressing only. Its lanes already supply
+// distinct values, even when those values reach a diamond through block parameters.
+fn iteration_varying_values(
+    function: &crate::KirFunction,
+    header_id: BlockId,
+    scalar_blocks: &[BlockId],
+    induction: crate::ValueId,
+    next_induction: crate::ValueId,
+) -> Option<BTreeSet<crate::ValueId>> {
+    let mut varying = BTreeSet::from([induction, next_induction]);
+    // The recognized shape is either a single body or a topologically
+    // ordered diamond. Other carried state has already been checked.
+    for id in std::iter::once(header_id).chain(scalar_blocks.iter().copied()) {
+        let block = function.blocks.iter().find(|b| b.id == id)?;
+        for instruction in &block.instructions {
+            if instruction.results.is_empty()
+                || matches!(instruction.kind, KirInstructionKind::Load { .. })
+            {
+                continue;
+            }
+            let mut depends_on_index = false;
+            super::visit_instruction_uses(instruction, &mut |value| {
+                depends_on_index |= varying.contains(&value);
+            });
+            if depends_on_index {
+                varying.extend(instruction.results.iter().map(|result| result.value));
+            }
+        }
+        let mut propagate = |edge: &crate::KirEdge| -> Option<()> {
+            if scalar_blocks.contains(&edge.target) {
+                let target = function.blocks.iter().find(|b| b.id == edge.target)?;
+                if target.params.len() != edge.args.len() {
+                    return None;
+                }
+                for (param, arg) in target.params.iter().zip(&edge.args) {
+                    if varying.contains(arg) {
+                        varying.insert(param.value);
+                    }
+                }
+            }
+            Some(())
+        };
+        match &block.terminator {
+            crate::KirTerminator::Jump { edge } => propagate(edge)?,
+            crate::KirTerminator::Branch {
+                then_edge,
+                else_edge,
+                ..
+            } => {
+                propagate(then_edge)?;
+                propagate(else_edge)?;
+            }
+            crate::KirTerminator::Return { .. } => return None,
+        }
+    }
+    Some(varying)
+}
+
+fn vector_loop_state_is_forwarded(
+    function: &crate::KirFunction,
+    header: &crate::KirBlock,
+    latch: &crate::KirBlock,
+    induction: crate::ValueId,
+    reduction: Option<&VectorReduction>,
+) -> bool {
+    let crate::KirTerminator::Jump { edge: backedge } = &latch.terminator else {
+        return false;
+    };
+    let crate::KirTerminator::Branch { then_edge, .. } = &header.terminator else {
+        return false;
+    };
+    if backedge.target != header.id || backedge.args.len() != header.params.len() {
+        return false;
+    }
+    let mut carried = header.params.iter().enumerate().filter(|(_, param)| {
+        param.value != induction && reduction.is_none_or(|r| r.header_value != param.value)
+    });
+    // The common straight-line case needs no whole-function forwarding index.
+    if then_edge.target == latch.id
+        && carried.clone().all(|(i, param)| {
+            then_edge.args.get(i) == Some(&param.value)
+                && latch
+                    .params
+                    .get(i)
+                    .is_some_and(|p| p.value == backedge.args[i])
+        })
+    {
+        return true;
+    }
+    let mut budget = AffineAnalysisBudget::for_function(function);
+    let Some(forwarding) = ForwardingIndex::new(function, &mut budget) else {
+        return false;
+    };
+    carried.all(|(i, param)| {
+        forwarding_leaves_until(&forwarding, backedge.args[i], param.value, &mut budget)
+            .ok()
+            .flatten()
+            .is_some_and(|leaves| leaves == BTreeSet::from([param.value]))
+    })
 }
 
 fn diamond_select_arm_values(

@@ -2263,6 +2263,14 @@ fn native_aarch64_modular_sum_should_carry_a_vector_and_reduce_once_before_the_s
 fn native_aarch64_modular_accumulator_should_reject_partial_sum_and_lagged_aliases() {
     let cases = [
         (
+            "export unsafe fn product(a: slice<u32>, n: u32, seed: u32) -> u32 contract { requires n <= a.len; effects read(a); } { let i: u32 = 0; let total: u32 = seed; while i < n { total = total * (a[i] + total); i = i + 1; } return total; }",
+            "vector-reduction-exposes-partial-accumulator",
+        ),
+        (
+            "export unsafe fn sum(a: slice<u64>, n: u32, seed: u64) -> u64 contract { requires n <= a.len; effects read(a); } { let i: u32 = 0; let total: u64 = seed; while i < n { total = total + (a[i] + total); i = i + 1; } return total; }",
+            "vector-reduction-exposes-partial-accumulator",
+        ),
+        (
             "export unsafe fn sum(a: slice<u32>, n: u32, seed: u32) -> u32 contract { requires n <= a.len; effects read(a); } { let i: u32 = 0; let total: u32 = seed; while i < n { total = total + total * a[i]; i = i + 1; } return total; }",
             "vector-reduction-exposes-partial-accumulator",
         ),
@@ -2280,7 +2288,7 @@ fn native_aarch64_modular_accumulator_should_reject_partial_sum_and_lagged_alias
         let discovery = discover_vectorization_candidates(&pre);
         assert!(
             discovery.candidates.is_empty(),
-            "Native persistent accumulation must preserve scalar partial sums"
+            "Native vector reductions must preserve observable partial results"
         );
         assert!(
             discovery
@@ -3031,7 +3039,13 @@ fn vector_candidate_requires_target_splat_support_for_scalar_select_arms() {
 #[test]
 fn wasm_simd128_slice_len_bound_with_changing_backedge_descriptor_should_be_rejected() {
     let (pre, _) = wasm_map_state(WASM_CHANGING_SLICE_LEN_SUM, KirWasmFeatures::Simd128);
-    let discovery = discover_vectorization_candidates(&pre);
+    let rejected = discover_vectorization_candidates(&pre);
+    assert!(rejected.candidates.is_empty(), "{rejected:#?}");
+    // Even a candidate from the same loop with an invariant descriptor must
+    // be rejected if the materializer sees the changing backedge.
+    let invariant = WASM_CHANGING_SLICE_LEN_SUM.replace("current = other;", "current = current;");
+    let (stable, _) = wasm_map_state(&invariant, KirWasmFeatures::Simd128);
+    let discovery = discover_vectorization_candidates(&stable);
     let candidate = discovery
         .candidates
         .iter()
@@ -3535,4 +3549,309 @@ fn wasm_unknown_alias_maps_should_stay_scalar_in_baseline_and_o0() {
         assert!(!text.contains("vector_load"), "{text}");
         assert!(!text.contains("vector_store"), "{text}");
     }
+}
+
+#[test]
+fn loop_vectorization_should_not_broadcast_loop_carried_values_as_uniform_data() {
+    let indexed_map = |body: &str| {
+        format!(
+            r#"
+export unsafe fn map(a: slice<u32>, out: slice<u32>, n: u32) -> void
+contract {{ requires n <= a.len && n <= out.len; requires noalias(a, out); effects read(a), write(out); }}
+{{
+  let i: u32 = 0;
+  while i < n {{ {body} }}
+}}
+"#
+        )
+    };
+    let cases = [
+        ("index", indexed_map("out[i] = a[i] + i; i = i + 1;")),
+        ("product", indexed_map("out[i] = a[i] * i; i = i + 1;")),
+        ("copy", indexed_map("let old: u32 = i; out[i] = a[i] * old; i = i + 1;")),
+        ("derived", indexed_map("out[i] = a[i] + (i + 1); i = i + 1;")),
+        ("post-increment", indexed_map("let idx: u32 = i; i = i + 1; out[idx] = a[idx] * i;")),
+        ("diamond", indexed_map(r#"
+            let v: u32 = a[i];
+            let pick: u32 = 0;
+            if i < 13 { pick = v + 1; } else { pick = v + 7; }
+            out[i] = pick;
+            i = i + 1;
+        "#)),
+        ("reduction", r#"
+export unsafe fn sum(a: slice<u32>, n: u32, seed: u32) -> u32
+contract { requires n <= a.len; effects read(a); }
+{
+  let i: u32 = 0;
+  let total: u32 = seed;
+  while i < n { total = total + (a[i] + i); i = i + 1; }
+  return total;
+}
+"#.to_owned()),
+        ("carried state", r#"
+export unsafe fn map(a: slice<u32>, out: slice<u32>, n: u32) -> void
+contract { requires n <= a.len && n <= out.len; requires noalias(a, out); effects read(a), write(out); }
+{
+  let i: u32 = 0;
+  let marker: u32 = 301;
+  while i < n { out[i] = a[i] + marker; marker = i; i = i + 1; }
+}
+"#.to_owned()),
+        ("exit state", r#"
+export unsafe fn map(a: slice<u32>, out: slice<u32>, n: u32) -> u32
+contract { requires n <= a.len && n <= out.len; requires noalias(a, out); effects read(a), write(out); }
+{
+  let i: u32 = 0;
+  let marker: u32 = 301;
+  while i < n { let v: u32 = a[i]; marker = i; out[i] = v + 2; i = i + 1; }
+  return marker;
+}
+"#.to_owned()),
+    ];
+    let profiles = [
+        (
+            "AArch64 VF candidates",
+            native_profile_with_triple(KirConsumer::NativeLibrary, 1, "aarch64-apple-darwin"),
+        ),
+        (
+            "x86-64 VF/UF candidates",
+            native_profile_with_triple(KirConsumer::NativeLibrary, 4, "x86_64-unknown-linux-gnu"),
+        ),
+        (
+            "WASM SIMD128",
+            KirTargetProfile::webassembly_with_features(KirWasmFeatures::Simd128),
+        ),
+    ];
+
+    for (case, source) in cases {
+        for (target, profile) in &profiles {
+            let (pre, contracts) = map_state_with_profile(&source, profile.clone());
+            let result = run_kir_pass_pipeline(
+                pre.module().clone(),
+                KirOptimizationLevel::O3,
+                contracts.as_ref(),
+            );
+            assert!(
+                result.errors.is_empty(),
+                "{case} / {target}: {:?}",
+                result.errors
+            );
+            assert_eq!(
+                result.stats.vectorized_loops, 0,
+                "{case} / {target} must fall back while the changing scalar would be splatted: {:#?}",
+                result.vector_explanations
+            );
+        }
+    }
+
+    let safe = r#"
+export unsafe fn map(a: slice<u32>, out: slice<u32>, bias: u32, n: u32) -> void
+contract { requires n <= a.len && n <= out.len; requires noalias(a, out); effects read(a), write(out); }
+{ let i: u32 = 0; while i < n { out[i] = a[i] + bias; i = i + 1; } }
+"#;
+    let (pre, contracts) = map_state(safe);
+    let discovery = discover_vectorization_candidates(&pre);
+    let candidate = discovery
+        .candidates
+        .iter()
+        .find(|candidate| candidate.vf == 4)
+        .expect("a truly loop-invariant parameter should remain vectorizable");
+    let prepared = prepare_vectorization_trial(&pre, candidate).expect("uniform input trial");
+    assert_eq!(
+        check_vectorization_trial_independently(
+            &pre,
+            &prepared.trial,
+            &prepared.plan,
+            &prepared.charge,
+        ),
+        Ok(())
+    );
+    let result = run_kir_pass_pipeline(
+        pre.module().clone(),
+        KirOptimizationLevel::O3,
+        contracts.as_ref(),
+    );
+    assert!(result.errors.is_empty(), "{:?}", result.errors);
+    assert_eq!(
+        result.stats.vectorized_loops, 1,
+        "{:#?}",
+        result.vector_explanations
+    );
+}
+
+#[test]
+fn vector_checker_should_reject_induction_dependent_splats_and_carried_state() {
+    let (pre, _) = map_state(MAP);
+    let candidates = discover_vectorization_candidates(&pre).candidates;
+    assert!(!candidates.is_empty());
+
+    for candidate in candidates {
+        let prepared = prepare_vectorization_trial(&pre, &candidate).expect("uniform input");
+        let check_trial = |trial: &KirVerifiedProgramState| {
+            assert!(validate_kir_module(trial.module()).errors.is_empty());
+            check_vectorization_trial_independently(&pre, trial, &prepared.plan, &prepared.charge)
+        };
+        assert_eq!(check_trial(&prepared.trial), Ok(()));
+        let body_index = prepared.trial.module().functions[0]
+            .blocks
+            .iter()
+            .position(|block| block.label == "loop_simd_body")
+            .expect("vector body");
+        let mut bad_splat = prepared.trial.clone();
+        let body = &mut bad_splat.module_mut().functions[0].blocks[body_index];
+        let chunk = body
+            .instructions
+            .iter()
+            .find_map(|inst| match &inst.kind {
+                KirInstructionKind::VectorLoad { access, .. } => Some(access.start),
+                _ => None,
+            })
+            .expect("chunk induction");
+        let scalar = body
+            .instructions
+            .iter_mut()
+            .find_map(|inst| match &mut inst.kind {
+                KirInstructionKind::VectorSplat { scalar, .. } => Some(scalar),
+                _ => None,
+            })
+            .expect("constant broadcast");
+        *scalar = chunk;
+        assert!(
+            check_trial(&bad_splat).is_err(),
+            "accepted a broadcast of the chunk index"
+        );
+
+        let header = pre.module().functions[0]
+            .blocks
+            .iter()
+            .find(|block| block.id == candidate.header)
+            .expect("source header");
+        let bound = header
+            .params
+            .iter()
+            .position(|param| {
+                param.value != candidate.induction
+                    && matches!(
+                        param.type_node.as_scalar(),
+                        Some(calckernel::MirType::Primitive(
+                            calckernel::MirPrimitiveTypeName::U32
+                        ))
+                    )
+            })
+            .expect("forwarded u32 loop bound");
+        let mut bad_state = prepared.trial.clone();
+        let body = &mut bad_state.module_mut().functions[0].blocks[body_index];
+        let calckernel::KirTerminator::Jump { edge } = &mut body.terminator else {
+            panic!("expected the vector loop backedge");
+        };
+        edge.args[bound] = chunk;
+        assert!(
+            check_trial(&bad_state).is_err(),
+            "accepted a changed loop bound"
+        );
+
+        let index = header
+            .params
+            .iter()
+            .position(|p| p.value == candidate.induction)
+            .expect("induction parameter");
+        let mut bad_tail = prepared.trial.clone();
+        let vector_header = bad_tail.module_mut().functions[0]
+            .blocks
+            .iter_mut()
+            .find(|block| block.label == "loop_simd_header")
+            .expect("vector header");
+        let iv = vector_header.params[index].value;
+        let n = vector_header.params[bound].value;
+        let calckernel::KirTerminator::Branch { else_edge, .. } = &mut vector_header.terminator
+        else {
+            panic!("expected the vector loop condition");
+        };
+        else_edge.args[bound] = iv;
+        let tail = check_trial(&bad_tail);
+
+        // The backedge still passes the correct bound, but the broadcast
+        // reads an alias of the induction variable through the body edge.
+        let mut alias = prepared.trial.clone();
+        let blocks = &mut alias.module_mut().functions[0].blocks;
+        let vector_header = blocks
+            .iter_mut()
+            .find(|block| block.label == "loop_simd_header")
+            .unwrap();
+        let calckernel::KirTerminator::Branch { then_edge, .. } = &mut vector_header.terminator
+        else {
+            panic!("expected the vector body edge");
+        };
+        let slot = then_edge
+            .args
+            .iter()
+            .position(|v| *v == n)
+            .expect("bound slot");
+        then_edge.args[slot] = iv;
+        let body = &mut blocks[body_index];
+        let calckernel::KirTerminator::Jump { edge } = &mut body.terminator else {
+            panic!("expected the vector loop backedge");
+        };
+        edge.args[bound] = n;
+        let alias_value = body.params[slot].value;
+        let broadcast = body
+            .instructions
+            .iter_mut()
+            .find_map(|inst| match &mut inst.kind {
+                KirInstructionKind::VectorSplat { scalar, .. } => Some(scalar),
+                _ => None,
+            })
+            .unwrap();
+        *broadcast = alias_value;
+        let alias = check_trial(&alias);
+        assert!(
+            tail.is_err() && alias.is_err(),
+            "tail: {tail:?}, body alias: {alias:?}"
+        );
+    }
+}
+
+#[test]
+fn vector_checker_rejects_broadcasting_a_partial_product() {
+    let source = r#"
+export fn product(a: slice<u32>, n: u32, seed: u32) -> u32 {
+  let i: u32 = 0;
+  let total: u32 = seed;
+  while i < n { total = total * (a[i] + 7); i = i + 1; }
+  return total;
+}
+"#;
+    let (pre, _) = map_state(source);
+    let candidate = discover_vectorization_candidates(&pre).candidates.remove(0);
+    let mut prepared = prepare_vectorization_trial(&pre, &candidate).expect("product trial");
+    let check_trial = |trial: &KirVerifiedProgramState| {
+        assert!(validate_kir_module(trial.module()).errors.is_empty());
+        check_vectorization_trial_independently(&pre, trial, &prepared.plan, &prepared.charge)
+    };
+    assert_eq!(check_trial(&prepared.trial), Ok(()));
+    let accumulator = candidate.reduction.as_ref().expect("product").body_value;
+    let slot = pre.module().functions[0]
+        .blocks
+        .iter()
+        .find(|b| b.id == candidate.body)
+        .and_then(|b| b.params.iter().position(|p| p.value == accumulator))
+        .expect("accumulator slot");
+    let body = prepared.trial.module_mut().functions[0]
+        .blocks
+        .iter_mut()
+        .find(|b| b.label == "loop_simd_body")
+        .expect("vector body");
+    let scalar = body
+        .instructions
+        .iter_mut()
+        .find_map(|inst| match &mut inst.kind {
+            KirInstructionKind::VectorSplat { scalar, .. } => Some(scalar),
+            _ => None,
+        })
+        .expect("constant broadcast");
+    *scalar = body.params[slot].value;
+    assert!(
+        check_trial(&prepared.trial).is_err(),
+        "accepted partial product broadcast"
+    );
 }

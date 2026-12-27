@@ -56,6 +56,13 @@ lane mapping、memory/broadcast groups、runtime predicates、epilogue、cost、
 和 proof roots。已有 modular integer reduction 与纯 compare/select 使用同一
 plan family。Strict floating reduction 继续不可用，因为重关联会改变 rounding。
 
+只有在各通道中取值相同的标量才可以广播。归纳变量可用于连续寻址，但在
+`out[i] = a[i] * i` 这类表达式中，每个通道都需要自己的索引值。若向量化会把
+索引或它的下一轮取值广播给整组元素，编译器就保留标量 KIR。检查器还会验证其他
+循环携带值在各向量组之间的传递，包括只在退出循环后才被读取的值。按组归约和跨组累加
+都要求上一次的累加值只用于归约更新。如果其他表达式读取了中间和或中间积，或循环中需要
+把这些中间结果写入内存，编译器就保留标量递推。
+
 对符合条件的 unchecked `i32` 和 `u32` 求和，AArch64 Native 和 WebAssembly SIMD128
 可以在循环中保留四路累加器，交错因子为 1。每路初值为零。退出向量循环时合并各路结果，
 加上一次原始初值，再继续执行标量尾部。若程序读取中间累加结果，包括通过其他循环携带值
@@ -171,7 +178,7 @@ identity 描述 legality evidence，budget identity 描述有界 analysis work�
 reconstruction；它使用 indexed worklist，并将建索引与每条已访问 edge 的工作计入
 `16 * kir_function_units + 64`，最多按 8192 个 function unit 计。Native cache key 包含 cost、proof 和
 完整的确定性 budget identity，因此变更规则后不能复用旧优化 evidence。Native 代码生成的缓存键还区分
-持续执行区间、AArch64 模加累加器和小循环调度策略。KIR v3、公共 CLI、源语法和
+持续执行区间、AArch64 模加累加器、小循环调度和通道间取值不变性检查。KIR v3、公共 CLI、源语法和
 Native/WASM ABI 保持原有契约。
 
 Affine analysis 按 KIR size 限制 work，限制 coefficient term 数量，dependence

@@ -100,6 +100,41 @@ export fn product_u32(a: slice<u32>, n: u32) -> u32 {
   while i < n { total = total * a[i]; i = i + 1; }
   return total;
 }
+
+export unsafe fn map_index(a: slice<u32>, out: slice<u32>, n: u32) -> void
+contract { requires n <= a.len && n <= out.len; requires noalias(a, out); effects read(a), write(out); }
+{
+  let i: u32 = 0;
+  while i < n { out[i] = a[i] + i; i = i + 1; }
+}
+
+export fn sum_index(a: slice<u32>, n: u32, seed: u32) -> u32 {
+  let i: u32 = 0;
+  let sum: u32 = seed;
+  while i < n { sum = sum + (a[i] + i); i = i + 1; }
+  return sum;
+}
+
+export fn product_with_accumulator(a: slice<u32>, n: u32, seed: u32) -> u32 {
+  let i: u32 = 0;
+  let product: u32 = seed;
+  while i < n { product = product * (a[i] + product); i = i + 1; }
+  return product;
+}
+
+export unsafe fn map_with_u64_accumulator(
+  a: slice<u64>, out: slice<u64>, n: u32, seed: u64
+) -> void
+contract { requires n <= a.len && n <= out.len; requires noalias(a, out); effects read(a), write(out); }
+{
+  let i: u32 = 0;
+  let total: u64 = seed;
+  while i < n {
+    out[i] = a[i] + total;
+    total = total + a[i];
+    i = i + 1;
+  }
+}
 "#;
 
 #[repr(C)]
@@ -331,6 +366,89 @@ fn generated_native_kernels_should_match_o0_at_o1_through_o3_in_every_supported_
     fs::remove_dir_all(root).expect("remove generated differential directory");
 }
 
+fn check_loop_carried_values(o0: &DynamicLibrary, o3: &DynamicLibrary) {
+    type Sum = unsafe extern "C" fn(*mut u32, u32, u32, u32) -> u32;
+    type Map = unsafe extern "C" fn(*mut u32, u32, *mut u32, u32, u32);
+    let mut input = std::array::from_fn::<_, 67, _>(|index| u32::MAX - 3 * index as u32);
+    let seed = u32::MAX - 11;
+    for library in [o0, o3] {
+        // SAFETY: Both unchecked exports take flattened slices, a count and (for sum) a seed.
+        let sum: Sum = unsafe { library.symbol("sum_index") };
+        let map: Map = unsafe { library.symbol("map_index") };
+        for count in [0_usize, 1, 3, 4, 7, 8, 15, 16, 17, 31, 32, 33, input.len()] {
+            let mut output = [42_u32; 67];
+            let mut expected = output;
+            let mut total = seed;
+            for i in 0..count {
+                expected[i] = input[i].wrapping_add(i as u32);
+                total = total.wrapping_add(expected[i]);
+            }
+            // SAFETY: The slices are disjoint and both have at least count elements.
+            let actual = unsafe {
+                map(
+                    input.as_mut_ptr(),
+                    input.len() as u32,
+                    output.as_mut_ptr(),
+                    output.len() as u32,
+                    count as u32,
+                );
+                sum(input.as_mut_ptr(), input.len() as u32, count as u32, seed)
+            };
+            assert_eq!(output, expected, "indexed map at length {count}");
+            assert_eq!(actual, total, "indexed sum at length {count}");
+        }
+    }
+    type MapU64 = unsafe extern "C" fn(*mut u64, u32, *mut u64, u32, u32, u64);
+    for (library, label) in [(o0, "O0"), (o3, "O3")] {
+        let product: Sum = unsafe { library.symbol("product_with_accumulator") };
+        let map_u64: MapU64 = unsafe { library.symbol("map_with_u64_accumulator") };
+        let input = std::array::from_fn::<_, 67, _>(|index| {
+            u32::MAX.wrapping_sub(u32::try_from(index).unwrap().wrapping_mul(7))
+        });
+        let input_u64 = std::array::from_fn::<_, 67, _>(|index| {
+            u64::MAX.wrapping_sub(u64::try_from(index).unwrap().wrapping_mul(11))
+        });
+        for count in [0_usize, 1, 3, 4, 7, 8, 15, 16, 17, 31, 32, 33, input.len()] {
+            let seed = u32::MAX - 19;
+            let expected_product = input[..count]
+                .iter()
+                .fold(seed, |acc, value| acc.wrapping_mul(value.wrapping_add(acc)));
+            let actual_product = unsafe {
+                product(
+                    input.as_ptr().cast_mut(),
+                    input.len() as u32,
+                    count as u32,
+                    seed,
+                )
+            };
+            assert_eq!(
+                actual_product, expected_product,
+                "{label} product count={count}"
+            );
+
+            let seed_u64 = u64::MAX - 101;
+            let mut total = seed_u64;
+            let mut expected = [0_u64; 67];
+            for index in 0..count {
+                expected[index] = input_u64[index].wrapping_add(total);
+                total = total.wrapping_add(input_u64[index]);
+            }
+            let mut output = [0_u64; 67];
+            unsafe {
+                map_u64(
+                    input_u64.as_ptr().cast_mut(),
+                    input_u64.len() as u32,
+                    output.as_mut_ptr(),
+                    output.len() as u32,
+                    count as u32,
+                    seed_u64,
+                );
+            }
+            assert_eq!(output, expected, "{label} u64 map count={count}");
+        }
+    }
+}
+
 #[test]
 fn differential_vector_loop_should_match_o0_for_zero_short_exact_remainder_and_overlap_fallback() {
     let root = std::env::temp_dir().join(format!(
@@ -353,6 +471,7 @@ fn differential_vector_loop_should_match_o0_for_zero_short_exact_remainder_and_o
     );
     let o0 = DynamicLibrary::open(&o0_path);
     let o3 = DynamicLibrary::open(&o3_path);
+    check_loop_carried_values(&o0, &o3);
     type Map = unsafe extern "C" fn(*mut u32, u32, *mut u32, u32, u32);
     for len in [0_u32, 3, 8, 9, 16, 19, 31] {
         let input = std::array::from_fn::<_, 32, _>(|index| {
@@ -694,7 +813,8 @@ fn compile_vector_library(
         // profitable subset. Baseline x86-64 conservatively rejects the
         // strict-f64 divide and both horizontal-reduction loops: LLVM keeps a
         // loop-carried vector accumulator more efficiently than reducing each
-        // CK vector chunk. AArch64 accepts the complete corpus.
+        // CK vector chunk. Both targets must avoid broadcasting the index
+        // as data or broadcasting a partial reduction result.
         let expected_vectorized_loops = if cfg!(target_arch = "x86_64") { 5 } else { 8 };
         assert_eq!(
             result.stats.vectorized_loops, expected_vectorized_loops,
@@ -726,6 +846,10 @@ fn compile_vector_library(
             "map_diamond".to_string(),
             "sum_u32".to_string(),
             "product_u32".to_string(),
+            "map_index".to_string(),
+            "sum_index".to_string(),
+            "product_with_accumulator".to_string(),
+            "map_with_u64_accumulator".to_string(),
         ],
     )
     .expect("link vector differential library");

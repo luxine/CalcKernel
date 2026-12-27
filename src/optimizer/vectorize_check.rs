@@ -363,8 +363,23 @@ pub fn check_vectorization_trial_independently(
     {
         return compiler("vector entry does not preserve the original loop state");
     }
-    if !persistent_add && epilogue_edge.target != candidate.header {
-        return compiler("vector epilogue does not enter the original scalar header");
+    if vector_header.params.len() != vector_entry.args.len() {
+        return compiler("vector header parameter count does not match the entry");
+    }
+    if !persistent_add
+        && (epilogue_edge.target != candidate.header
+            || !epilogue_edge
+                .args
+                .iter()
+                .copied()
+                .eq(vector_header.params.iter().map(|p| p.value))
+            || !epilogue_edge
+                .memory_args
+                .iter()
+                .copied()
+                .eq(vector_header.memory_params.iter().map(|p| p.version)))
+    {
+        return compiler("vector epilogue does not restore the original scalar loop state");
     }
     let original_header = original
         .blocks
@@ -485,6 +500,25 @@ pub fn check_vectorization_trial_independently(
         }
         (vector_induction, vector_induction)
     } else {
+        let KirTerminator::Branch { then_edge, .. } = &original_header.terminator else {
+            return compiler("vector source body edge is missing");
+        };
+        let renamed = original_header
+            .params
+            .iter()
+            .zip(&vector_header.params)
+            .map(|(old, new)| (old.value, new.value))
+            .collect::<BTreeMap<_, _>>();
+        if vector_body_edge.args.len() != then_edge.args.len() + usize::from(persistent_add)
+            || vector_body_edge.args.len() != vector_body.params.len()
+            || then_edge
+                .args
+                .iter()
+                .zip(&vector_body_edge.args)
+                .any(|(source, actual)| renamed.get(source) != Some(actual))
+        {
+            return compiler("vector body arguments do not preserve the source header mapping");
+        }
         let scalar_chunk_zero = vector_body
             .params
             .get(body_induction_index)
@@ -553,6 +587,11 @@ pub fn check_vectorization_trial_independently(
     else {
         return compiler("vector body lost its backedge");
     };
+    if vector_header.params.len() != original_header.params.len() + usize::from(persistent_add)
+        || vector_backedge.args.len() != vector_header.params.len()
+    {
+        return compiler("vector backedge does not cover every header parameter");
+    }
     let next_induction = vector_backedge
         .args
         .get(induction_index)
@@ -560,6 +599,62 @@ pub fn check_vectorization_trial_independently(
         .ok_or_else(|| TransactionCheckError::compiler("vector backedge induction is missing"))?;
     if next_chunk_start(*chunk_starts.last().expect("initial chunk"))? != next_induction {
         return compiler("vector backedge does not advance by VF*UF");
+    }
+    let reduction_index = candidate.reduction.as_ref().and_then(|reduction| {
+        original_header
+            .params
+            .iter()
+            .position(|param| param.value == reduction.header_value)
+    });
+    let body_origins = vector_body
+        .params
+        .iter()
+        .zip(&vector_body_edge.args)
+        .map(|(param, source)| (param.value, *source))
+        .collect::<BTreeMap<_, _>>();
+    for index in 0..original_header.params.len() {
+        if index == induction_index || Some(index) == reduction_index {
+            continue;
+        }
+        let arg = vector_backedge.args[index];
+        if body_origins.get(&arg).copied().unwrap_or(arg) != vector_header.params[index].value {
+            return compiler("vector backedge changes a forwarded scalar loop state");
+        }
+    }
+
+    // The emitted vector body is a single SSA block. Propagate the actual
+    // group indices in instruction order, independently of source identities.
+    let mut varying = BTreeSet::from([vector_induction, scalar_chunk_zero, next_induction]);
+    varying.extend(chunk_starts.iter().copied());
+    if let Some(index) = reduction_index {
+        let accumulator = vector_header.params[index].value;
+        varying.insert(accumulator);
+        varying.insert(vector_backedge.args[index]);
+        varying.extend(
+            body_origins
+                .iter()
+                .filter_map(|(param, source)| (*source == accumulator).then_some(*param)),
+        );
+    }
+    for instruction in &vector_body.instructions {
+        if let KirInstructionKind::VectorSplat { scalar, .. } = instruction.kind
+            && varying.contains(&scalar)
+        {
+            return compiler("vector body splats an iteration-varying scalar");
+        }
+        if instruction.results.is_empty()
+            || matches!(instruction.kind, KirInstructionKind::VectorLoad { .. })
+        {
+            continue;
+        }
+        let mut depends_on_iteration =
+            matches!(instruction.kind, KirInstructionKind::VectorReduce { .. });
+        super::analysis::visit_instruction_uses(instruction, &mut |v| {
+            depends_on_iteration |= varying.contains(&v);
+        });
+        if depends_on_iteration {
+            varying.extend(instruction.results.iter().map(|r| r.value));
+        }
     }
     let old_region_count = original.vector_regions.len();
     if transformed.vector_regions.get(..old_region_count)
@@ -1887,14 +1982,14 @@ fn reconstruct_vector_source_independently(
             "Native persistent reduction changes unsupported non-induction carried scalar state"
         }));
     }
-    if (wasm_simd128 || eligible_persistent_add)
-        && let Some(reduction) = reduction.as_ref()
-    {
+    // A horizontal fold loses intermediate results for both persistent and
+    // per-chunk accumulators. Only the recurrence itself may read the partial value.
+    if let Some(reduction) = reduction.as_ref() {
         let mut recurrent = BTreeSet::from([reduction.header_value, reduction.body_value]);
         let updated = defining_instruction_by_id(original, reduction.instruction)
             .and_then(|instruction| instruction.results.first())
             .map(|result| result.value)
-            .ok_or_else(|| malformed("persistent reduction result is missing"))?;
+            .ok_or_else(|| malformed("vector reduction result is missing"))?;
         recurrent.insert(updated);
         recurrent.extend(
             body.params
@@ -1914,7 +2009,7 @@ fn reconstruct_vector_source_independently(
                 || (index != accumulator_index && recurrent.contains(&root))
             {
                 return Err(malformed(
-                    "persistent reduction leaks an old or updated accumulator through another backedge parameter",
+                    "vector reduction leaks an old or updated accumulator through another backedge parameter",
                 ));
             }
         }
@@ -1933,12 +2028,19 @@ fn reconstruct_vector_source_independently(
                 || (instruction.id != reduction.instruction && uses != 0)
                 || matches!(instruction.kind, KirInstructionKind::Store { .. })
             {
-                return Err(malformed(
-                    "persistent reduction exposes a partial accumulator",
-                ));
+                return Err(malformed("vector reduction exposes a partial accumulator"));
             }
         }
     }
+    let scalar_inputs = CheckedScalarInputs::reconstruct(
+        original,
+        header,
+        &scalar_blocks,
+        backedge,
+        induction,
+        reduction.as_ref(),
+    )
+    .ok_or_else(|| malformed("vector source changes unsupported carried scalar state"))?;
     let mut affine = if is_wasm_affine_plan(plan) {
         if pre_state.module().profile.wasm_features() != Some(crate::KirWasmFeatures::Simd128)
             || plan.vf != 2
@@ -2134,6 +2236,7 @@ fn reconstruct_vector_source_independently(
         plan,
         version_predicate.is_some() || affine.is_some(),
         affine.as_ref(),
+        &scalar_inputs,
     )?;
     if minimum_trip != expected_minimum {
         return Err(malformed(
@@ -2378,6 +2481,125 @@ fn scalar_loop_state_is_forwarded(
                     || Some(index) == reduction_index
                     || backedge.args[index] == body_param.value)
         })
+}
+
+/// Reconstruct the scalar data flow using the source shape rather than the
+/// proposer's classification. Edges are visited once in body, arms, merge order.
+struct CheckedScalarInputs {
+    operands: BTreeMap<ValueId, Vec<ValueId>>,
+    induction: ValueId,
+    next_induction: ValueId,
+}
+
+impl CheckedScalarInputs {
+    fn reconstruct(
+        function: &crate::KirFunction,
+        header: &crate::KirBlock,
+        scalar_blocks: &[BlockId],
+        backedge: &crate::KirEdge,
+        induction: ValueId,
+        reduction: Option<&CheckedVectorReduction>,
+    ) -> Option<Self> {
+        if backedge.target != header.id || backedge.args.len() != header.params.len() {
+            return None;
+        }
+        let mut origins = header
+            .params
+            .iter()
+            .map(|param| (param.value, param.value))
+            .collect::<BTreeMap<_, _>>();
+        let mut operands = BTreeMap::<ValueId, Vec<ValueId>>::new();
+        for id in std::iter::once(header.id).chain(scalar_blocks.iter().copied()) {
+            let block = source_block(function, id)?;
+            // A merge preserves a slot only when every predecessor forwards
+            // that same slot. Computed values, including the select, have no origin.
+            if id != header.id {
+                for param in &block.params {
+                    let incoming = operands.get(&param.value)?;
+                    if let Some(&root) = origins.get(incoming.first()?)
+                        && incoming
+                            .iter()
+                            .all(|value| origins.get(value) == Some(&root))
+                    {
+                        origins.insert(param.value, root);
+                    }
+                }
+            }
+            for inst in &block.instructions {
+                if let KirInstructionKind::Copy { value } = inst.kind
+                    && let Some(&root) = origins.get(&value)
+                {
+                    origins.insert(inst.results.first()?.value, root);
+                }
+                // A load already supplies separate lanes. Its address is
+                // checked by the memory proof, not an arithmetic broadcast.
+                if !matches!(inst.kind, KirInstructionKind::Load { .. }) {
+                    for result in &inst.results {
+                        super::analysis::visit_instruction_uses(inst, &mut |v| {
+                            operands.entry(result.value).or_default().push(v);
+                        });
+                    }
+                }
+            }
+            let mut forward = |edge: &crate::KirEdge| -> Option<()> {
+                if scalar_blocks.contains(&edge.target) {
+                    let target = source_block(function, edge.target)?;
+                    if edge.args.len() != target.params.len() {
+                        return None;
+                    }
+                    for (param, arg) in target.params.iter().zip(&edge.args) {
+                        operands.entry(param.value).or_default().push(*arg);
+                    }
+                }
+                Some(())
+            };
+            match &block.terminator {
+                KirTerminator::Jump { edge } => forward(edge)?,
+                KirTerminator::Branch {
+                    then_edge,
+                    else_edge,
+                    ..
+                } => {
+                    forward(then_edge)?;
+                    forward(else_edge)?;
+                }
+                KirTerminator::Return { .. } => return None,
+            }
+        }
+        let mut next_induction = None;
+        for (param, arg) in header.params.iter().zip(&backedge.args) {
+            if param.value == induction {
+                next_induction = Some(*arg);
+            } else if reduction.is_none_or(|r| r.header_value != param.value)
+                && origins.get(arg) != Some(&param.value)
+            {
+                return None;
+            }
+        }
+        Some(Self {
+            operands,
+            induction,
+            next_induction: next_induction?,
+        })
+    }
+
+    fn broadcast_uses_index(&self, splats: &BTreeSet<(ValueId, KirLaneType)>) -> bool {
+        // Walk backwards from the actual scalar broadcast inputs. This stops
+        // at loads, constants and the already verified loop entry values.
+        let mut pending = splats.iter().map(|(v, _)| *v).collect::<Vec<_>>();
+        let mut visited = BTreeSet::new();
+        while let Some(value) = pending.pop() {
+            if value == self.induction || value == self.next_induction {
+                return true;
+            }
+            if visited.insert(value)
+                && let Some(inputs) = self.operands.get(&value)
+            {
+                pending.extend(inputs);
+            }
+        }
+        false
+    }
 }
 
 fn independently_collect_operations(
@@ -2637,6 +2859,7 @@ fn independently_price_vector_plan(
     plan: &VectorizationPlan,
     has_runtime_predicate: bool,
     affine: Option<&CheckedWasmAffine>,
+    scalar_inputs: &CheckedScalarInputs,
 ) -> Result<(KirCostEstimate, u32), TransactionCheckError> {
     let malformed = |message: &str| TransactionCheckError::compiler(message);
     let profile = &pre_state.module().profile;
@@ -2915,6 +3138,11 @@ fn independently_price_vector_plan(
                 splat_inputs.insert((root, lane));
             }
         }
+    }
+    if scalar_inputs.broadcast_uses_index(&splat_inputs) {
+        return Err(malformed(
+            "vector source splats an iteration-varying scalar",
+        ));
     }
     for (value, lane) in splat_inputs {
         let repetitions = if independent_loop_local_constant(function, scalar_blocks, value) {
