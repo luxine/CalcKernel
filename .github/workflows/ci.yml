@@ -172,10 +172,10 @@ jobs:
       - name: Diagnose failed Windows native suite
         if: failure() && runner.os == 'Windows' && steps.native-suite.outcome == 'failure'
         timeout-minutes: 15
-        shell: pwsh
+        shell: bash
         env:
           RUST_BACKTRACE: 1
-        run: ./scripts/diagnose-native-windows.ps1
+        run: pwsh -NoProfile -NonInteractive -File ./scripts/diagnose-native-windows.ps1
       - name: Record target, fallback, detector, and named-object capability evidence
         run: |
           mkdir -p target/capability
@@ -281,6 +281,17 @@ jobs:
       - name: Gate cumulative schema 7 and schema 8 on the same stable worker
         id: performance-gate
         run: |
+          # Keep both benchmarks and all reference channels on the same logical CPU.
+          cpu="$(python3 -c 'import os; print(min(os.sched_getaffinity(0)))')"
+          taskset --pid --cpu-list "$cpu" "$$"
+          python3 - "$cpu" <<'PY'
+          import os, sys
+          cpu = int(sys.argv[1])
+          if os.sched_getaffinity(0) != {cpu}:
+              raise SystemExit("performance worker CPU affinity mismatch")
+          print(f"Performance suites pinned to CPU {cpu}")
+          PY
+          LC_ALL=C lscpu | grep -E '^(Architecture|Vendor ID|Model name|Thread\(s\) per core):'
           mkdir -p target/ckc-perf
           cargo bench --features native-toolchain --bench ckc_perf -- --case proof --task check --cpu baseline 2>&1 | tee target/ckc-perf/benchmark.log
           cp target/ckc-perf/results.json target/ckc-perf/results-baseline.json

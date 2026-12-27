@@ -155,3 +155,10 @@ runs:
       with:
         path: ${{ steps.layout.outputs.oracle-prefix }}
         key: ckc-llvm-v3-${{ runner.os }}-${{ runner.arch }}-${{ inputs.target }}-oracle-${{ steps.layout.outputs.recipe-digest }}${{ steps.arm64-msvc.outputs.cache-suffix }}
+
+    - name: Select MSVC for the Windows ARM64 Native bridge
+      if: runner.os == 'Windows' && inputs.target == 'aarch64-pc-windows-msvc'
+      shell: pwsh
+      run: |
+        # Cargo builds the C++ bridge even when both LLVM prefixes were cached.
+        "VCToolsVersion=14.44.35207" >> $env:GITHUB_ENV

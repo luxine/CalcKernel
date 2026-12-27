@@ -83,7 +83,9 @@ bootstrap LLVM. MSVC 14.52.37025 encounters an internal compiler error when
 building Clang 22.1.8 for this target. For both the `release` and `oracle`
 profiles, CMake runs the native ARM64 compiler and linker. Direct runtime
 compilation still uses the x64-hosted ARM64 compiler from the same toolset.
-The toolchain settings apply only to these two Windows build steps.
+Cargo uses that same MSVC version for the Native C++ bridge on Windows
+ARM64, including when the action restores cached prefixes. The CMake
+program search path applies only to the LLVM and Clang builds.
 
 Before restoring either prefix, the shared action checks for the matching
 v143 ATL headers and ARM64 library required by LLVM's DIA-based PDB reader.
@@ -94,7 +96,8 @@ and object checks. Linux performance jobs keep their existing cache keys and
 toolchains.
 
 If the required parallel Native suite fails on Windows, CI replays each test
-in a separate process and records the case name before it runs. If a native
+in a separate process. The replay starts PowerShell from the same Git Bash
+environment as the suite and logs each case before it runs. If a native
 assertion recurs in isolation, the log identifies the affected test even if the
 process exits. A replay cannot turn a failed suite into a passing check.
 

@@ -359,6 +359,20 @@ fn native_ci_and_distribution_builds_should_share_arm64_bootstrap() {
 }
 
 #[test]
+fn windows_arm64_bridge_should_use_the_llvm_toolset_even_on_a_cache_hit() {
+    let action = read(".github/actions/bootstrap-ckc-llvm/action.yml");
+    let setup = read("scripts/prepare-windows-arm64-msvc.ps1");
+    let step = action_step(&action, "Select MSVC for the Windows ARM64 Native bridge");
+    let version = "14.44.35207";
+    assert!(setup.contains(&format!("$toolset = '{version}'")));
+    assert!(step.lines().any(|line| line.trim()
+        == "if: runner.os == 'Windows' && inputs.target == 'aarch64-pc-windows-msvc'"));
+    assert!(step.contains(&format!(r#""VCToolsVersion={version}" >> $env:GITHUB_ENV"#)));
+    assert!(!step.contains("CMAKE_PROGRAM_PATH"));
+    assert_eq!(action.matches("VCToolsVersion=").count(), 1);
+}
+
+#[test]
 fn native_host_ci_should_preserve_parallel_failures_before_darwin_diagnostics() {
     let workflow = read(".github/workflows/ci.yml");
     let suite = workflow
@@ -403,9 +417,11 @@ fn native_ci_should_replay_windows_cases_only_after_the_required_suite_fails() {
     assert!(step.contains(
         "if: failure() && runner.os == 'Windows' && steps.native-suite.outcome == 'failure'"
     ));
-    assert!(step.contains("shell: pwsh"));
+    assert!(step.contains("shell: bash"));
     assert!(step.contains("timeout-minutes: 15"));
-    assert!(step.contains("run: ./scripts/diagnose-native-windows.ps1"));
+    assert!(step.contains(
+        "run: pwsh -NoProfile -NonInteractive -File ./scripts/diagnose-native-windows.ps1"
+    ));
     assert_eq!(workflow.matches("diagnose-native-windows.ps1").count(), 1);
 
     let script = read("scripts/diagnose-native-windows.ps1");
@@ -942,4 +958,34 @@ fn ci_should_execute_the_exact_v013_schema_eight_candidate_contract() {
         schema7 < schema8,
         "schema 7 must pass before schema 8 starts"
     );
+}
+
+#[test]
+fn performance_ci_should_pin_the_full_gate_before_collecting_samples() {
+    let workflow = read(".github/workflows/ci.yml");
+    let gate = workflow
+        .split_once("        id: performance-gate\n")
+        .expect("performance gate")
+        .1
+        .split("\n      - name:")
+        .next()
+        .unwrap();
+    let mut rest = gate;
+    for required in [
+        "min(os.sched_getaffinity(0))",
+        r#"taskset --pid --cpu-list "$cpu" "$$""#,
+        "os.sched_getaffinity(0) != {cpu}",
+        "--bench ckc_perf -- --case proof --task check --cpu baseline",
+        "check-native-performance.py target/ckc-perf/results-baseline.json",
+        "--bench pgo_perf -- --task collect",
+        "check-native-performance.py target/ckc-perf/v0.13-results.json",
+    ] {
+        rest = rest
+            .split_once(required)
+            .unwrap_or_else(|| panic!("missing or out-of-order gate operation {required:?}"))
+            .1;
+    }
+    assert_eq!(gate.matches("taskset ").count(), 1);
+    assert_eq!(gate.matches("cargo bench ").count(), 2);
+    assert!(!gate.contains("continue-on-error"));
 }

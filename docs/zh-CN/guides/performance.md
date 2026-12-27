@@ -35,6 +35,12 @@ checkout 按该 benchmark README 中列出的依赖运行。
 
 ## Sampling protocol
 
+Linux CI 在采样前，从工作机允许使用的逻辑 CPU 中选取编号最小的一颗，
+将整个性能步骤绑定到该 CPU，并通过子进程核验继承的亲和性。标量、向量、
+契约和配置文件引导优化的所有通道都使用同一 CPU，包括 C、Rust 和历史版本对照。
+作业日志记录处理器型号和选定的 CPU 编号。固定亲和性可以避免跨核迁移，
+仍可能受到其他进程争用资源的影响。原有稳定性检查保持不变。
+
 全部 timed channel 使用相同 source mode、input、batch、process 与 CPU policy。Dynamic load、
 symbol lookup 与 dispatch resolution 在 steady-state timing 前完成，report 证明 resolver 只执行
 一次。Channel 使用固定 rotating warm-up/sample schedule，保留实际 order/sample，采用 upper

@@ -61,7 +61,8 @@ Windows ARM64 的 CI 和分发作业使用 MSVC v143（14.44.35207）引导构�
 MSVC 14.52.37025 为该目标构建 Clang 22.1.8 时会遇到编译器内部错误。
 构建 `release` 和 `oracle` 两种配置时，CMake 均使用原生 ARM64 编译器和链接器。
 脚本直接编译运行时对象时，仍使用同一工具集内运行于 x64 的 ARM64 交叉编译器。
-这些工具链设置仅在上述两个 Windows 构建步骤内生效。
+在 Windows ARM64 上，Cargo 也使用相同版本的 MSVC 编译 Native C++ 桥接代码，
+从缓存恢复构建产物时同样如此。CMake 的程序搜索路径只对 LLVM 和 Clang 构建生效。
 
 恢复任一缓存前，共用的构建操作会检查 LLVM 的 PDB 读取器使用 DIA 所需的 v143 ATL
 头文件和 ARM64 库。仅在 GitHub 托管的运行器上自动安装缺失的 ATL 组件。
@@ -69,7 +70,8 @@ Windows ARM64 的两种缓存键都包含工具集版本、CMake 所用工具的
 SHA-256。两种配置都保留原有的清单和对象校验。Linux 性能作业的缓存键和工具链保持不变。
 
 Windows 上的必需 Native 并行测试失败后，CI 会在独立进程中逐个重放用例，
-并在启动前记录用例名。如果原生断言在单独重放时复现，即使进程退出，也能从日志中定位触发断言的用例。
+从与原测试相同的 Git Bash 环境启动 PowerShell，并在运行前记录用例名。
+如果原生断言在单独重放时复现，即使进程退出，也能从日志中定位触发断言的用例。
 重放结果不会改变原测试失败的结论。
 
 Windows ARM64 profile runtime 使用 `/forceInterlockedFunctions-` 编译，使 freestanding

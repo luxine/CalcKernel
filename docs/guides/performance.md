@@ -43,6 +43,14 @@ comparison and do not establish Clang/Rust WASM parity.
 
 ## Sampling protocol
 
+Before collecting the Linux CI measurements, the worker pins the entire
+performance step to the lowest logical CPU in its allowed set. A child process
+checks the inherited affinity before either benchmark starts. The scalar,
+vector, domain and profile-guided channels all use that CPU, including the C,
+Rust and historical controls. The worker logs its CPU model and selected CPU.
+Affinity prevents migration between logical CPUs. It cannot prevent contention
+with other processes or replace the stability checks.
+
 Every timed channel uses identical source mode, input, batch, process, and CPU
 policy. Dynamic loading, symbol lookup, and dispatch resolution occur before
 steady-state timing; the report proves that resolver execution happened once.
