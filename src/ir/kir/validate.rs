@@ -1,4 +1,7 @@
-use std::collections::{HashMap, HashSet};
+use std::{
+    borrow::Cow,
+    collections::{HashMap, HashSet},
+};
 
 use crate::{MirBinaryOp, MirPrimitiveTypeName, MirType, MirUnaryOp};
 
@@ -19,21 +22,21 @@ enum MemoryDefinition {
 }
 
 #[derive(Clone)]
-struct ValueRecord {
+struct ValueRecord<'a> {
     definition: Option<ValueDefinition>,
-    type_node: KirValueType,
+    type_node: Cow<'a, KirValueType>,
 }
 
 /// Validation-local queries, rebuilt from the actual function on every check.
 /// Dense storage is bounded by definition count, never by an untrusted max ID.
 /// Sparse identities and any later inserts use the same exact lookup semantics.
-struct ValueTable {
+struct ValueTable<'a> {
     base: u32,
-    dense: Vec<Option<ValueRecord>>,
-    sparse: HashMap<ValueId, ValueRecord>,
+    dense: Vec<Option<ValueRecord<'a>>>,
+    sparse: HashMap<ValueId, ValueRecord<'a>>,
 }
 
-impl ValueTable {
+impl<'a> ValueTable<'a> {
     fn new(mut ids: impl Iterator<Item = ValueId>, capacity: usize) -> Self {
         let (base, size) = ids.next().map_or((0, 0), |first| {
             let (min, max) = ids.fold((first.index(), first.index()), |(min, max), id| {
@@ -61,7 +64,7 @@ impl ValueTable {
             .filter(|index| *index < self.dense.len())
     }
 
-    fn get(&self, value: ValueId) -> Option<&ValueRecord> {
+    fn get(&self, value: ValueId) -> Option<&ValueRecord<'a>> {
         self.dense_index(value)
             .and_then(|index| self.dense[index].as_ref())
             .or_else(|| self.sparse.get(&value))
@@ -72,28 +75,39 @@ impl ValueTable {
     }
 
     fn type_of(&self, value: ValueId) -> Option<&KirValueType> {
-        self.get(value).map(|record| &record.type_node)
+        self.get(value).map(|record| record.type_node.as_ref())
     }
 
     fn record(
         &mut self,
         value: ValueId,
-        type_node: &KirValueType,
+        type_node: Cow<'a, KirValueType>,
         definition: Option<ValueDefinition>,
     ) -> Option<ValueDefinition> {
-        let empty = ValueRecord {
-            definition: None,
-            type_node: type_node.clone(),
+        let new = ValueRecord {
+            definition,
+            type_node,
         };
         let record = if let Some(index) = self.dense_index(value) {
-            self.dense[index].get_or_insert(empty)
+            let Some(record) = self.dense[index].as_mut() else {
+                self.dense[index] = Some(new);
+                return None;
+            };
+            record
         } else {
-            self.sparse.entry(value).or_insert(empty)
+            use std::collections::hash_map::Entry;
+            match self.sparse.entry(value) {
+                Entry::Occupied(entry) => entry.into_mut(),
+                Entry::Vacant(entry) => {
+                    entry.insert(new);
+                    return None;
+                }
+            }
         };
-        // Legacy validation retains the first definition after a module-wide ID
-        // collision, but still records the last type for subsequent diagnostics.
-        record.type_node.clone_from(type_node);
-        definition.and_then(|definition| record.definition.replace(definition))
+        // After a module-wide ID collision, retain the first definition but
+        // use the last type for subsequent diagnostics.
+        record.type_node = new.type_node;
+        definition.and_then(|d| record.definition.replace(d))
     }
 }
 
@@ -446,7 +460,7 @@ fn validate_function(
         define_value(
             function,
             param.value,
-            &KirValueType::Scalar(param.type_node.clone()),
+            Cow::Owned(KirValueType::Scalar(param.type_node.clone())),
             ValueDefinition::FunctionParam,
             None,
             None,
@@ -476,7 +490,7 @@ fn validate_function(
             define_value(
                 function,
                 param.value,
-                &param.type_node,
+                Cow::Borrowed(&param.type_node),
                 ValueDefinition::BlockParam(block.id),
                 Some(block.id),
                 None,
@@ -519,7 +533,7 @@ fn validate_function(
                 define_value(
                     function,
                     result.value,
-                    &result.type_node,
+                    Cow::Borrowed(&result.type_node),
                     ValueDefinition::Instruction(block.id, index),
                     Some(block.id),
                     Some(instruction.id),
@@ -1883,15 +1897,15 @@ fn define_memory(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn define_value(
-    function: &KirFunction,
+fn define_value<'a>(
+    function: &'a KirFunction,
     value: ValueId,
-    type_node: &KirValueType,
+    type_node: Cow<'a, KirValueType>,
     definition: ValueDefinition,
     block: Option<BlockId>,
     instruction: Option<InstructionId>,
     module_value_ids: &mut HashSet<ValueId>,
-    values: &mut ValueTable,
+    values: &mut ValueTable<'a>,
     errors: &mut Vec<KirValidationError>,
 ) {
     let fresh = module_value_ids.insert(value);
@@ -2434,7 +2448,7 @@ mod tests {
             let mut values = ValueTable::new(std::iter::once(value), 1);
             values.record(
                 value,
-                &KirValueType::Scalar(MirType::Void),
+                Cow::Owned(KirValueType::Scalar(MirType::Void)),
                 Some(ValueDefinition::BlockParam(definition)),
             );
             let memories = HashMap::from([(memory, MemoryDefinition::BlockParam(definition))]);
@@ -2510,7 +2524,7 @@ mod tests {
                     old_types.insert(value, types[round % types.len()].clone());
                     let actual = table.record(
                         value,
-                        &types[round % types.len()],
+                        Cow::Borrowed(&types[round % types.len()]),
                         fresh.then_some(definition),
                     );
                     assert_eq!(actual, previous);
@@ -2524,6 +2538,59 @@ mod tests {
                     }
                 }
             }
+        }
+    }
+
+    #[test]
+    fn value_table_should_borrow_source_types_and_keep_duplicate_semantics() {
+        let first_type = KirValueType::Scalar(MirType::Primitive(crate::MirPrimitiveTypeName::I32));
+        let last_type = KirValueType::FixedVector {
+            lane: KirLaneType::I32,
+            lanes: 4,
+        };
+        let owned_type = KirValueType::Scalar(MirType::Void);
+        for ids in [vec![0, 1], vec![0, u32::MAX]] {
+            let mut table =
+                ValueTable::new(ids.iter().copied().map(ValueId::from_index), ids.len());
+            let dense = ids != [0, u32::MAX];
+            let first = ValueId::from_index(ids[0]);
+            let first_definition = ValueDefinition::FunctionParam;
+            assert_eq!(
+                table.record(first, Cow::Borrowed(&first_type), Some(first_definition)),
+                None
+            );
+            let stored_first_type = table.get(first).expect("recorded value");
+            assert!(
+                matches!(&stored_first_type.type_node, Cow::Borrowed(stored) if std::ptr::eq(*stored, &first_type))
+            );
+            assert_eq!(stored_first_type.definition, Some(first_definition));
+
+            let last_definition = ValueDefinition::BlockParam(BlockId::from_index(7));
+            assert_eq!(
+                table.record(first, Cow::Borrowed(&last_type), Some(last_definition)),
+                Some(first_definition)
+            );
+            let stored_last_type = table.get(first).expect("updated value");
+            assert!(
+                matches!(&stored_last_type.type_node, Cow::Borrowed(stored) if std::ptr::eq(*stored, &last_type))
+            );
+            assert_eq!(stored_last_type.definition, Some(last_definition));
+            assert_eq!(table.type_of(first), Some(&last_type));
+
+            let extra = ValueId::from_index(ids[1]);
+            assert_eq!(
+                table.record(
+                    extra,
+                    Cow::Owned(owned_type.clone()),
+                    Some(ValueDefinition::Instruction(BlockId::from_index(9), 2)),
+                ),
+                None
+            );
+            assert!(matches!(
+                &table.get(extra).expect("owned value type").type_node,
+                Cow::Owned(stored) if stored == &owned_type
+            ));
+            assert_eq!(table.dense.is_empty(), !dense);
         }
     }
 
