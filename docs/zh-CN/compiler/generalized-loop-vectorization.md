@@ -79,10 +79,14 @@ exact trip 仍可通过；其他 exact trip 则保留 scalar。
 runtime threshold。Proven-bounded 或 profile-estimated trip 如果区间比最大 candidate width 短，就覆盖
 区间中的每个 iteration；否则使用首尾 residue window，每端最多 64 个 iteration，总计最多 128 个。
 循环次数未知时，令 `H` 为合法候选的最小 threshold，`W` 为最大候选宽度（最多 64）。所有目标都对
-`max(H - 1, 0)` 到 `H + W - 1` 的场景计价，覆盖标量回退和短循环。Native 还从 `max(4W, H + W)`
-起取连续 `W` 个循环次数。第二个区间覆盖最宽候选执行至少四个完整向量组后的所有余数，让排序计入
-启动成本被多组执行分摊的效果。Native 最多考虑 129 个场景，WebAssembly 仍然最多考虑 65 个。
-两个区间均不改变运行时循环保护、合法向量宽度或向量组准入门槛。Explanation 以 `H` 为代表值。若某 candidate
+`max(H - 1, 0)` 到 `H + W - 1` 的场景计价，覆盖标量回退和短循环。Native 还从
+`max(G * W, H + W)` 起取连续 `W` 个循环次数，默认 `G = 4`。只有通过独立检查且最小循环次数
+不超过 `16 * W` 的方案才能作为延长区间的依据。比较交织因子相同且大于 1 的方案时，若较宽方案的
+向量循环体每组成本不高于最便宜的较窄方案，则整个循环共用 `G = 16`。这样在较长的区间内，最大
+标量尾部小于循环次数的十六分之一。每个方案仍分别计入自身的启动、尾部和代码增长成本。
+Native 最多考虑 129 个场景，WebAssembly 仍然最多考虑 65 个。两个区间均不改变运行时循环保护、
+合法向量宽度或准入门槛。
+Explanation 以 `H` 为代表值。若某 candidate
 自己的 threshold 高于当前场景，则按 scalar fallback 计价，vector group 和 scalar tail 都为零。同一
 scope 内所有 Loop SIMD 和 loop-SLP alternative 共用有限场景集。聚合 cost 是有界排序启发式，不代表
 概率估计，也不是最坏 normalized ratio。

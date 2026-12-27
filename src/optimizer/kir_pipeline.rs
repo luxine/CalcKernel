@@ -1741,41 +1741,50 @@ fn classify_loop_trip_estimate(
     profile_estimate.unwrap_or(LoopTripEstimate::Unknown)
 }
 
+// Only compare checked plans that can run at the longer horizon. Widening
+// must not increase the price of a group at the same interleave factor.
+fn native_steady_groups(
+    width: u32,
+    checked: impl Iterator<Item = (u16, u8, u32, u64)> + Clone,
+) -> u32 {
+    const EXTENDED: u32 = 16;
+    let prices = checked.filter(|&(_, uf, minimum, _)| uf > 1 && minimum <= EXTENDED * width);
+    let flat_cost = prices.clone().any(|(vf, uf, _, cost)| {
+        prices
+            .clone()
+            .filter(|&(other_vf, other_uf, ..)| other_uf == uf && other_vf < vf)
+            .map(|(_, _, _, other_cost)| other_cost)
+            .min()
+            .is_some_and(|narrow| cost <= narrow)
+    });
+    if flat_cost { EXTENDED } else { 4 }
+}
+
 fn loop_profitability_scenarios(
     estimate: LoopTripEstimate,
-    candidates: &[super::VectorizationCandidate],
-    native_consumer: bool,
+    representative: u32,
+    width: u32,
+    steady_groups: Option<u32>,
 ) -> Vec<u32> {
     match estimate {
         LoopTripEstimate::Exact { iterations } => vec![iterations],
         LoopTripEstimate::ProvenBounded { .. } | LoopTripEstimate::ProfileEstimated { .. } => {
             let (minimum, maximum) = estimate.endpoints().expect("bounded trip estimate");
-            complete_residue_endpoint_scenarios(
-                minimum,
-                maximum,
-                maximum_candidate_width(candidates),
-            )
+            complete_residue_endpoint_scenarios(minimum, maximum, width)
         }
         LoopTripEstimate::Unknown => {
-            let width = maximum_candidate_width(candidates);
-            let minimum_horizon = candidates
-                .iter()
-                .map(|candidate| candidate.minimum_trip)
-                .min()
-                .unwrap_or(0);
             // Include scalar fallback and every residue near the first profitable
             // trip. Here a wider plan can spend most of its time in fallback.
-            let start = minimum_horizon.saturating_sub(1);
-            let end = minimum_horizon.saturating_add(width - 1);
-            if !native_consumer {
+            let start = representative.saturating_sub(1);
+            let end = representative.saturating_add(width - 1);
+            let Some(groups) = steady_groups else {
                 return (start..=end).collect();
-            }
+            };
             let mut scenarios = Vec::with_capacity((2 * width + 1) as usize);
             scenarios.extend(start..=end);
-            // Price sustained execution over one more residue window after
-            // four full groups of the widest plan. Anchor both windows to
-            // the same frontier, independent of any one plan's high cutoff.
-            let steady = (4 * width).max(end.saturating_add(1));
+            // Keep every remainder in the second shared window. At 16
+            // full groups the worst scalar tail is below 1/16 of the trip.
+            let steady = (groups * width).max(end.saturating_add(1));
             if steady > end {
                 scenarios.extend(steady..=steady.saturating_add(width - 1));
             }
@@ -2689,15 +2698,14 @@ fn run_loop_simd_frontier(
             });
             continue;
         }
-        let scenarios =
-            loop_profitability_scenarios(trip_estimate, &loop_candidates, native_consumer);
+        let width = maximum_candidate_width(&loop_candidates);
         let representative_iterations = trip_estimate.representative(&loop_candidates);
         let scalar_cost_basis =
             loop_frontier_cost_basis(&loop_candidates[0], trip_estimate, &state.module().profile)?;
         let growth_unit = scalar_cost_basis.epilogue_entry;
         let scalar_body_cost = u32::try_from(scalar_cost_basis.scalar_per_iteration)
             .map_err(|_| "loop frontier scalar body cost exceeds cost schema".to_string())?;
-        let mut vector_alternatives = Vec::new();
+        let mut checked = Vec::new();
         for candidate in loop_candidates {
             let prepared = match kir_passes::materialize_vectorization_trial(state, &candidate) {
                 Ok(prepared) => prepared,
@@ -2738,22 +2746,7 @@ fn run_loop_simd_frontier(
                         trip_estimate,
                         &state.module().profile,
                     )?;
-                    let rank = rank_vector_candidate(
-                        &state.module().profile,
-                        &candidate,
-                        &prepared.plan,
-                        basis,
-                        &scenarios,
-                        trip_estimate,
-                        representative_iterations,
-                    );
-                    vector_alternatives.push((
-                        rank,
-                        candidate,
-                        prepared,
-                        scalar_body_cost,
-                        representative_iterations,
-                    ));
+                    checked.push((basis, candidate, prepared));
                 }
                 Err(super::TransactionCheckError::Reject(reason)) => {
                     audit.record_noncommitting_attempt(
@@ -2771,6 +2764,42 @@ fn run_loop_simd_frontier(
                 }
                 Err(super::TransactionCheckError::Compiler(error)) => return Err(error),
             }
+        }
+        // Keep the original frontier anchors. Only checked trials contribute
+        // group prices when deciding whether to extend the common window.
+        let steady_groups =
+            (native_consumer && trip_estimate == LoopTripEstimate::Unknown).then(|| {
+                native_steady_groups(
+                    width,
+                    checked
+                        .iter()
+                        .map(|(basis, c, _)| (c.vf, c.uf, c.minimum_trip, basis.vector_per_group)),
+                )
+            });
+        let scenarios = loop_profitability_scenarios(
+            trip_estimate,
+            representative_iterations,
+            width,
+            steady_groups,
+        );
+        let mut vector_alternatives = Vec::with_capacity(checked.len());
+        for (basis, candidate, prepared) in checked {
+            let rank = rank_vector_candidate(
+                &state.module().profile,
+                &candidate,
+                &prepared.plan,
+                basis,
+                &scenarios,
+                trip_estimate,
+                representative_iterations,
+            );
+            vector_alternatives.push((
+                rank,
+                candidate,
+                prepared,
+                scalar_body_cost,
+                representative_iterations,
+            ));
         }
         vector_alternatives.sort_by(|left, right| compare_vector_profitability(&left.0, &right.0));
         let Some((_, representative, _, scalar_body_cost, iterations)) =
@@ -3912,6 +3941,23 @@ mod tests {
         SourceFile, ValueId, build_kir_module, build_kir_module_with_profile, check,
         import_contract_facts, lower_to_mir,
     };
+
+    #[test]
+    fn steady_window_requires_cost_neutral_widening_at_the_same_interleave() {
+        let horizon = |prices: &[(u16, u8, u32, u64)]| {
+            super::native_steady_groups(16, prices.iter().copied())
+        };
+        assert_eq!(horizon(&[(2, 2, 8, 10), (4, 2, 16, 10)]), 16);
+        assert_eq!(horizon(&[(4, 2, 16, 9), (2, 2, 8, 10)]), 16);
+        assert_eq!(horizon(&[(2, 2, 8, 10), (4, 2, 16, 11)]), 4);
+        assert_eq!(horizon(&[(2, 2, 8, 10), (4, 4, 16, 10)]), 4);
+        assert_eq!(horizon(&[(2, 1, 4, 8), (4, 1, 8, 8)]), 4);
+        assert_eq!(horizon(&[(2, 2, 8, 10), (4, 2, 257, 1)]), 4);
+        let mut three = [(2, 2, 8, 4), (4, 2, 16, 40), (8, 2, 32, 30)];
+        assert_eq!(horizon(&three), 4);
+        three.reverse();
+        assert_eq!(horizon(&three), 4);
+    }
 
     fn verified_result() -> KirPassManagerResult {
         let checked = check(&SourceFile::new(

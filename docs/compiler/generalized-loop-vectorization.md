@@ -104,11 +104,16 @@ last residue windows of at most 64 iterations each, for at most 128 scenarios.
 For unknown trips, let `H` be the smallest minimum threshold among legal
 candidates and `W` the widest candidate width, capped at 64. All targets
 price `max(H - 1, 0)` through `H + W - 1` to cover fallback and short loops.
-Native also prices `W` consecutive trip counts starting at `max(4W, H + W)`.
-This second window covers each remainder after at least four full groups of
-the widest alternative, allowing setup costs to amortize. Native considers at
-most 129 scenarios and WebAssembly retains at most 65. Neither window changes
-the runtime trip guard, legal lane widths, or the group admission threshold.
+Native also prices `W` consecutive trip counts starting at `max(G * W, H + W)`.
+The default is `G = 4`. Only independently checked plans with a minimum trip
+count of at most `16 * W` can justify extending the window. At a given
+interleave factor greater than one, if a wider plan's vector body costs no
+more per group than the cheapest narrower plan, use `G = 16` for the entire
+loop. This keeps the largest scalar remainder below one sixteenth of the
+long-window trip count. Each plan still pays its own setup, tail and growth
+costs. Native considers at most 129 scenarios and WebAssembly retains at
+most 65. Neither window changes the runtime guard, legal widths or admission
+threshold.
 The explanation uses `H` as its representative; a candidate whose own threshold
 is above a scenario is scored as scalar fallback with zero vector groups and
 zero scalar-tail work. All Loop SIMD and loop-SLP alternatives in the scope use

@@ -414,6 +414,7 @@ fn loop_source(function: &str, arguments: &str, trip: &str, contract: &str, body
 }
 
 pub(super) fn unknown_native_scenarios(
+    state: &KirVerifiedProgramState,
     candidates: &[calckernel::VectorizationCandidate],
 ) -> Vec<u32> {
     let threshold = candidates
@@ -427,7 +428,44 @@ pub(super) fn unknown_native_scenarios(
         .max()
         .expect("non-empty frontier")
         .clamp(1, 64);
-    let first_full_window = (4 * width).max(threshold + width);
+    let prices = candidates
+        .iter()
+        .filter(|c| c.minimum_trip <= 16 * width)
+        .filter_map(|candidate| {
+            let prepared = calckernel::prepare_vectorization_trial(state, candidate).ok()?;
+            check_vectorization_trial_independently(
+                state,
+                &prepared.trial,
+                &prepared.plan,
+                &prepared.charge,
+            )
+            .ok()?;
+            let groups =
+                candidate.minimum_trip / (u32::from(candidate.vf) * u32::from(candidate.uf));
+            Some((
+                candidate.vf,
+                candidate.uf,
+                u64::from(candidate.predicted_cost.transformed_body),
+                u64::from(groups),
+            ))
+        })
+        .collect::<Vec<_>>();
+    let mut horizon = 4;
+    for &(vf, uf, body, groups) in &prices {
+        let narrower = prices
+            .iter()
+            .filter(|(v, u, ..)| *v < vf && *u == uf)
+            .collect::<Vec<_>>();
+        if uf > 1
+            && !narrower.is_empty()
+            && narrower
+                .iter()
+                .all(|(_, _, other, n)| body * n <= other * groups)
+        {
+            horizon = 16;
+        }
+    }
+    let first_full_window = (horizon * width).max(threshold + width);
     (threshold.saturating_sub(1)..threshold + width)
         .chain(first_full_window..first_full_window + width)
         .collect()
@@ -667,6 +705,59 @@ fn profitability_matrix_cases() -> Vec<(&'static str, String, Option<u32>, bool)
 }
 
 #[test]
+fn native_unknown_trip_should_amortize_cost_neutral_widening() {
+    let cases = [
+        (
+            "map",
+            "a: slice<u32>, out: slice<u32>, n: u32",
+            "contract { requires noalias(a, out); effects read(a), write(out); }",
+            "out[i] = a[i] + 7",
+        ),
+        (
+            "zip",
+            "a: slice<u32>, b: slice<u32>, out: slice<u32>, n: u32",
+            "contract { requires noalias(a, b) && noalias(a, out) && noalias(b, out); effects read(a), read(b), write(out); }",
+            "out[i] = a[i] + b[i]",
+        ),
+    ];
+    for (name, args, contract, body) in cases {
+        let source = loop_source(name, args, "n", contract, body);
+        for (triple, uf) in [
+            ("aarch64-unknown-linux-gnu", 2),
+            ("x86_64-unknown-linux-gnu", 4),
+        ] {
+            let profile = custom_native_profile_for_triple(1, 1, 1, triple, uf);
+            let state = frontier_state_with_profile(&source, name, profile);
+            let candidates = discover_vectorization_candidates(&state).candidates;
+            let width = 4 * u32::from(uf);
+            for vf in [2, 4] {
+                assert!(
+                    candidates.iter().any(|c| c.vf == vf && c.uf == uf),
+                    "{name} on {triple}: missing VF{vf}/UF{uf} from the legal frontier"
+                );
+            }
+            let h = candidates.iter().map(|c| c.minimum_trip).min().unwrap();
+            let scenarios = unknown_native_scenarios(&state, &candidates);
+            let short = (h.saturating_sub(1)..h + width).collect::<Vec<_>>();
+            assert_eq!(&scenarios[..short.len()], short);
+            assert_eq!(
+                &scenarios[short.len()..],
+                (16 * width..17 * width).collect::<Vec<_>>()
+            );
+            let (winner, explanation) = assert_frontier_matches_reference(
+                name,
+                &state,
+                &candidates,
+                &scenarios,
+                None,
+                false,
+            );
+            assert_eq!(winner, (4, uf), "{name} on {triple}: {explanation}");
+        }
+    }
+}
+
+#[test]
 fn generalized_profitability_matrix_should_match_independent_scenario_winners() {
     for (name, source, exact_trip, guarded) in profitability_matrix_cases() {
         let state = frontier_state_with_profile(&source, name, frontier_native_profile());
@@ -731,7 +822,7 @@ fn generalized_profitability_matrix_should_match_independent_scenario_winners() 
         }
         let scenarios = exact_trip
             .map(|iterations| vec![iterations])
-            .unwrap_or_else(|| unknown_native_scenarios(&candidates));
+            .unwrap_or_else(|| unknown_native_scenarios(&state, &candidates));
         let (_, explanation) = assert_frontier_matches_reference(
             name,
             &state,
@@ -794,7 +885,7 @@ contract { requires noalias(source, destination); effects read(source), write(de
     ] {
         let state = frontier_state_with_profile(source, name, frontier_native_profile());
         let candidates = discover_vectorization_candidates(&state).candidates;
-        let scenarios = unknown_native_scenarios(&candidates);
+        let scenarios = unknown_native_scenarios(&state, &candidates);
         outcomes.push(assert_frontier_matches_reference(
             name,
             &state,
@@ -1152,11 +1243,11 @@ fn native_unknown_trip_should_price_sustained_work_without_forcing_vector_width(
         ("aarch64-unknown-linux-gnu", 2),
         ("x86_64-unknown-linux-gnu", 4),
     ] {
-        for (wide_cost, expected_vf) in [(1, 4), (2, 2)] {
+        for (wide_cost, expected_vf) in [(1, 4), (2, 2), (3, 2), (4, 2)] {
             let profile = custom_native_profile_for_triple(1, 1, wide_cost, triple, max_uf);
             let state = frontier_state_with_profile(&source, "shift.ck", profile);
             let candidates = discover_vectorization_candidates(&state).candidates;
-            let scenarios = unknown_native_scenarios(&candidates);
+            let scenarios = unknown_native_scenarios(&state, &candidates);
             assert!(candidates.iter().any(|candidate| candidate.vf == 4));
             assert!(candidates.iter().any(|candidate| candidate.vf == 2));
             let result = run_kir_pass_pipeline(

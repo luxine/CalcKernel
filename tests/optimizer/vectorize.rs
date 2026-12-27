@@ -253,7 +253,7 @@ fn reference_vector_frontier_winner(
     exact_trip: Option<u32>,
 ) -> (u16, u8) {
     let scenarios = exact_trip.map_or_else(
-        || super::vector_profitability::unknown_native_scenarios(candidates),
+        || super::vector_profitability::unknown_native_scenarios(state, candidates),
         |iterations| vec![iterations],
     );
     reference_vector_frontier_winner_for_scenarios(state, candidates, exact_trip, &scenarios)
@@ -743,8 +743,11 @@ fn loop_simd_should_enumerate_and_materialize_target_bounded_interleave_factors(
         1,
         "{vector_attempts:#?}"
     );
-    let unknown_representative = discovery
-        .candidates
+    // The O3 scalar passes can change growth and tail costs after the O2
+    // materialization checks above. Price the frontier on the actual pre-state.
+    let frontier = super::vector_profitability::deferred_native_frontier(&pre);
+    let frontier_candidates = discover_vectorization_candidates(&frontier).candidates;
+    let unknown_representative = frontier_candidates
         .iter()
         .map(|candidate| candidate.minimum_trip)
         .min()
@@ -758,7 +761,7 @@ fn loop_simd_should_enumerate_and_materialize_target_bounded_interleave_factors(
         "the minimum-threshold unknown anchor must be identified as scalar fallback for higher-threshold candidates: {:#?}",
         result.vector_explanations
     );
-    let expected = reference_vector_frontier_winner(&pre, &discovery.candidates, None);
+    let expected = reference_vector_frontier_winner(&frontier, &frontier_candidates, None);
     assert!(
         vector_attempts.iter().any(|attempt| {
             attempt.disposition == CandidateDisposition::Accepted
