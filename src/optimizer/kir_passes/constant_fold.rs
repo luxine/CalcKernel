@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::collections::{BTreeMap, VecDeque};
 
 use crate::{
     BlockId, FunctionId, InstructionId, KirArithmeticSemantics, KirInstructionKind, KirModule,
@@ -42,23 +42,44 @@ pub(super) struct ScalarProposals {
     phis: Vec<PhiConstantRewrite>,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 enum ScalarWorkItem {
     Phi { block: usize, index: usize },
     Instruction { block: usize, index: usize },
 }
 
+impl ScalarWorkItem {
+    fn slot(self, starts: &[(usize, usize)]) -> usize {
+        match self {
+            Self::Phi { block, index } => starts[block].0 + index,
+            Self::Instruction { block, index } => starts[block].1 + index,
+        }
+    }
+}
+
 struct ScalarWorklist {
     queue: VecDeque<ScalarWorkItem>,
-    queued: BTreeSet<ScalarWorkItem>,
+    queued: Vec<bool>,
+    // Per-block start offsets for parameter and instruction slots. These
+    // use the function's storage order, independent of sparse KIR identities.
+    starts: Vec<(usize, usize)>,
     users: BTreeMap<ValueId, Vec<ScalarWorkItem>>,
 }
 
 impl ScalarWorklist {
     fn new(function: &crate::KirFunction) -> Self {
+        let mut item_count = 0;
+        let mut starts = Vec::with_capacity(function.blocks.len());
+        for block in &function.blocks {
+            let instructions = item_count + block.params.len();
+            starts.push((item_count, instructions));
+            item_count = instructions + block.instructions.len();
+        }
+        // Each item appears exactly once in the initial FIFO.
         let mut worklist = Self {
-            queue: VecDeque::new(),
-            queued: BTreeSet::new(),
+            queue: VecDeque::with_capacity(item_count),
+            queued: vec![true; item_count],
+            starts,
             users: BTreeMap::new(),
         };
         let block_indices = function
@@ -69,7 +90,7 @@ impl ScalarWorklist {
             .collect::<BTreeMap<_, _>>();
         for (block_index, block) in function.blocks.iter().enumerate() {
             for index in 0..block.params.len() {
-                worklist.enqueue(ScalarWorkItem::Phi {
+                worklist.queue.push_back(ScalarWorkItem::Phi {
                     block: block_index,
                     index,
                 });
@@ -79,20 +100,11 @@ impl ScalarWorklist {
                     block: block_index,
                     index,
                 };
-                worklist.enqueue(item);
-                for value in super::dce::instruction_uses(instruction) {
+                worklist.queue.push_back(item);
+                crate::optimizer::analysis::visit_instruction_uses(instruction, &mut |value| {
                     worklist.users.entry(value).or_default().push(item);
-                }
+                });
             }
-            let edges = match &block.terminator {
-                KirTerminator::Return { .. } => Vec::new(),
-                KirTerminator::Jump { edge } => vec![edge],
-                KirTerminator::Branch {
-                    then_edge,
-                    else_edge,
-                    ..
-                } => vec![then_edge, else_edge],
-            };
             let comparison = match block.terminator {
                 KirTerminator::Branch { condition, .. } => block
                     .instructions
@@ -109,11 +121,13 @@ impl ScalarWorklist {
                     }),
                 _ => None,
             };
-            for edge in edges {
+            let mut add_edge = |edge: &crate::KirEdge| {
                 let Some(&target) = block_indices.get(&edge.target) else {
-                    continue;
+                    return;
                 };
-                for (index, &value) in edge.args.iter().enumerate() {
+                // Only real parameters own queue slots, even on a malformed edge.
+                let params = &function.blocks[target].params;
+                for (index, &value) in edge.args.iter().take(params.len()).enumerate() {
                     let item = ScalarWorkItem::Phi {
                         block: target,
                         index,
@@ -129,27 +143,35 @@ impl ScalarWorklist {
                         }
                     }
                 }
+            };
+            match &block.terminator {
+                KirTerminator::Return { .. } => {}
+                KirTerminator::Jump { edge } => add_edge(edge),
+                KirTerminator::Branch {
+                    then_edge,
+                    else_edge,
+                    ..
+                } => {
+                    add_edge(then_edge);
+                    add_edge(else_edge);
+                }
             }
         }
         worklist
     }
 
-    fn enqueue(&mut self, item: ScalarWorkItem) {
-        if self.queued.insert(item) {
-            self.queue.push_back(item);
-        }
-    }
-
     fn pop(&mut self) -> Option<ScalarWorkItem> {
         let item = self.queue.pop_front()?;
-        self.queued.remove(&item);
+        self.queued[item.slot(&self.starts)] = false;
         Some(item)
     }
 
     fn value_changed(&mut self, value: ValueId) {
         if let Some(users) = self.users.get(&value) {
             for &item in users {
-                if self.queued.insert(item) {
+                let slot = item.slot(&self.starts);
+                if !self.queued[slot] {
+                    self.queued[slot] = true;
                     self.queue.push_back(item);
                 }
             }
@@ -1028,6 +1050,7 @@ mod tests {
         KirBoundsMode, KirBuildConfig, KirConsumer, KirOverflowMode, KirSanitizerMode, SourceFile,
         build_kir_module, check, lower_to_mir,
     };
+    use std::collections::BTreeSet;
 
     fn module() -> KirModule {
         module_from_source("export fn answer() -> i32 { return (20 + 22) * 2; }")
@@ -1058,6 +1081,178 @@ mod tests {
         module_from_source(
             "export fn choose(flag: bool) -> bool { let selected: bool = false; if flag { selected = true; } else { selected = true; } return selected; }",
         )
+    }
+
+    fn legacy_work_items(function: &crate::KirFunction) -> Vec<ScalarWorkItem> {
+        function
+            .blocks
+            .iter()
+            .enumerate()
+            .flat_map(|(block, body)| {
+                (0..body.params.len())
+                    .map(move |index| ScalarWorkItem::Phi { block, index })
+                    .chain(
+                        (0..body.instructions.len())
+                            .map(move |index| ScalarWorkItem::Instruction { block, index }),
+                    )
+            })
+            .collect()
+    }
+
+    fn legacy_users(function: &crate::KirFunction) -> BTreeMap<ValueId, Vec<ScalarWorkItem>> {
+        let block_indices = function
+            .blocks
+            .iter()
+            .enumerate()
+            .map(|(index, block)| (block.id, index))
+            .collect::<BTreeMap<_, _>>();
+        let mut users = BTreeMap::<ValueId, Vec<ScalarWorkItem>>::new();
+        for (block_index, block) in function.blocks.iter().enumerate() {
+            for (index, instruction) in block.instructions.iter().enumerate() {
+                let item = ScalarWorkItem::Instruction {
+                    block: block_index,
+                    index,
+                };
+                for value in super::super::dce::instruction_uses(instruction) {
+                    users.entry(value).or_default().push(item);
+                }
+            }
+            let comparison = match block.terminator {
+                KirTerminator::Branch { condition, .. } => block
+                    .instructions
+                    .iter()
+                    .find(|instruction| {
+                        instruction
+                            .results
+                            .first()
+                            .is_some_and(|result| result.value == condition)
+                    })
+                    .and_then(|instruction| match instruction.kind {
+                        KirInstructionKind::Compare { left, right, .. } => Some((left, right)),
+                        _ => None,
+                    }),
+                _ => None,
+            };
+            let mut edge = |target: &crate::KirEdge| {
+                let Some(&target_block) = block_indices.get(&target.target) else {
+                    return;
+                };
+                for (index, &value) in target.args.iter().enumerate() {
+                    let item = ScalarWorkItem::Phi {
+                        block: target_block,
+                        index,
+                    };
+                    users.entry(value).or_default().push(item);
+                    if let Some((left, right)) = comparison
+                        && (value == left || value == right)
+                    {
+                        for bound in [left, right] {
+                            users.entry(bound).or_default().push(item);
+                        }
+                    }
+                }
+            };
+            match &block.terminator {
+                KirTerminator::Return { .. } => {}
+                KirTerminator::Jump { edge: target } => edge(target),
+                KirTerminator::Branch {
+                    then_edge,
+                    else_edge,
+                    ..
+                } => {
+                    edge(then_edge);
+                    edge(else_edge);
+                }
+            }
+        }
+        users
+    }
+
+    #[test]
+    fn extra_edge_arguments_should_not_create_phantom_worklist_slots() {
+        let mut module = phi_module();
+        let function = &mut module.functions[0];
+        let expected = ScalarWorklist::new(function);
+        let edge = function
+            .blocks
+            .iter_mut()
+            .find_map(|block| match &mut block.terminator {
+                KirTerminator::Jump { edge } if !edge.args.is_empty() => Some(edge),
+                _ => None,
+            })
+            .expect("edge to a block parameter");
+        edge.args.push(edge.args[0]);
+        let actual = ScalarWorklist::new(function);
+        assert_eq!(actual.users, expected.users);
+        assert!(!crate::validate_kir_module(&module).errors.is_empty());
+    }
+
+    #[test]
+    fn dense_worklist_should_match_ordered_reference_for_sparse_block_ids() {
+        let mut module = module_from_source(
+            "export fn bounded(n: u32, flag: bool) -> i32 { let x: i32 = 0; if flag { x = 42; } else { x = 42; } if n < 8 { return x + 1; } return x + 2; }",
+        );
+        let function = &mut module.functions[0];
+        let remapping = function
+            .blocks
+            .iter()
+            .enumerate()
+            .map(|(index, block)| {
+                (
+                    block.id,
+                    BlockId::from_index((index as u32 + 1).saturating_mul(7_919) + 17),
+                )
+            })
+            .collect::<BTreeMap<_, _>>();
+        for block in &mut function.blocks {
+            block.id = remapping[&block.id];
+            match &mut block.terminator {
+                KirTerminator::Return { .. } => {}
+                KirTerminator::Jump { edge } => edge.target = remapping[&edge.target],
+                KirTerminator::Branch {
+                    then_edge,
+                    else_edge,
+                    ..
+                } => {
+                    then_edge.target = remapping[&then_edge.target];
+                    else_edge.target = remapping[&else_edge.target];
+                }
+            }
+        }
+        assert!(crate::validate_kir_module(&module).errors.is_empty());
+        let function = &module.functions[0];
+        let expected = legacy_work_items(function);
+        let mut worklist = ScalarWorklist::new(function);
+        assert_eq!(worklist.queued.len(), expected.len());
+        assert_eq!(worklist.queue.iter().copied().collect::<Vec<_>>(), expected);
+        assert_eq!(worklist.users, legacy_users(function));
+
+        let mut old_queue = VecDeque::from(expected.clone());
+        let mut old_queued = expected.iter().copied().collect::<BTreeSet<_>>();
+        let values = worklist.users.keys().copied().collect::<Vec<_>>();
+        for value in values.iter().chain(values.iter()).copied() {
+            if let Some(old) = old_queue.pop_front() {
+                old_queued.remove(&old);
+                assert_eq!(worklist.pop(), Some(old));
+            }
+            worklist.value_changed(value);
+            if let Some(users) = worklist.users.get(&value) {
+                for &item in users {
+                    if old_queued.insert(item) {
+                        old_queue.push_back(item);
+                    }
+                }
+            }
+            assert_eq!(
+                worklist.queue.iter().copied().collect::<Vec<_>>(),
+                old_queue.iter().copied().collect::<Vec<_>>()
+            );
+        }
+        while let Some(old) = old_queue.pop_front() {
+            old_queued.remove(&old);
+            assert_eq!(worklist.pop(), Some(old));
+        }
+        assert_eq!(worklist.pop(), None);
     }
 
     #[test]
