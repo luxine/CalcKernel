@@ -66,6 +66,10 @@ Windows ARM64 作业会在构建 LLVM 前检查配套的 v143 ATL 头文件和 A
 如果缺少其中任一项，作业会在托管运行器上使用 Visual Studio 安装程序补齐组件，
 保留 LLVM 的 PDB 读取器对 DIA 的支持。
 
+Windows 上的必需 Native 并行测试失败后，CI 会在独立进程中逐个重放用例，
+并在启动前记录用例名。如果原生断言在单独重放时复现，即使进程退出，也能从日志中定位触发断言的用例。
+重放结果不会改变原测试失败的结论。
+
 Windows ARM64 profile runtime 使用 `/forceInterlockedFunctions-` 编译，使 freestanding
 object 保留 baseline inline atomic，而不依赖 MSVC 默认生成的 CRT outline helper。
 Bootstrap 在接受 prefix 前检查已编译 object 的 undefined symbol，拒绝任何

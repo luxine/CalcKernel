@@ -199,6 +199,13 @@ jobs:
         env:
           RUST_BACKTRACE: 1
         run: cargo test --all-features --locked --test native -- --nocapture
+      - name: Diagnose failed Windows native suite
+        if: failure() && runner.os == 'Windows' && steps.native-suite.outcome == 'failure'
+        timeout-minutes: 15
+        shell: pwsh
+        env:
+          RUST_BACKTRACE: 1
+        run: ./scripts/diagnose-native-windows.ps1
       - name: Record target, fallback, detector, and named-object capability evidence
         run: |
           mkdir -p target/capability

@@ -311,6 +311,39 @@ fn native_host_ci_should_preserve_parallel_failures_before_darwin_diagnostics() 
 }
 
 #[test]
+fn native_ci_should_replay_windows_cases_only_after_the_required_suite_fails() {
+    let workflow = read(".github/workflows/ci.yml");
+    let (before, after) = workflow
+        .split_once("      - name: Diagnose failed Windows native suite\n")
+        .expect("Windows failure diagnostics");
+    assert!(before.contains("id: native-suite"));
+    let step = after.split("\n      - ").next().unwrap();
+    assert!(step.contains(
+        "if: failure() && runner.os == 'Windows' && steps.native-suite.outcome == 'failure'"
+    ));
+    assert!(step.contains("shell: pwsh"));
+    assert!(step.contains("timeout-minutes: 15"));
+    assert!(step.contains("run: ./scripts/diagnose-native-windows.ps1"));
+    assert_eq!(workflow.matches("diagnose-native-windows.ps1").count(), 1);
+
+    let script = read("scripts/diagnose-native-windows.ps1");
+    for required in [
+        "--locked",
+        "--all-features",
+        "--no-run",
+        "--message-format=json",
+        "compiler-artifact",
+        "--list",
+        "--exact",
+        "--test-threads=1",
+        "--nocapture",
+        "$LASTEXITCODE",
+    ] {
+        assert!(script.contains(required), "Windows replay needs {required}");
+    }
+}
+
+#[test]
 fn darwin_crash_diagnostics_should_capture_serial_and_parallel_backtraces() {
     let script = read("scripts/diagnose-native-darwin.sh");
     for required in [

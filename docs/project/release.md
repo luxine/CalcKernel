@@ -89,6 +89,11 @@ ATL headers and ARM64 library. If either is missing, the job installs the
 components on the hosted runner using the Visual Studio Installer. This keeps
 DIA support enabled in LLVM's PDB reader.
 
+If the required parallel Native suite fails on Windows, CI replays each test
+in a separate process and records the case name before it runs. If a native
+assertion recurs in isolation, the log identifies the affected test even if the
+process exits. A replay cannot turn a failed suite into a passing check.
+
 The Windows ARM64 profile runtime is compiled with
 `/forceInterlockedFunctions-`: its freestanding object must use baseline inline
 atomics, not MSVC's default outlined CRT helpers. Bootstrap checks the compiled
