@@ -2205,6 +2205,258 @@ fn wasm_modular_sum_should_carry_a_vector_and_reduce_once_before_the_scalar_tail
 }
 
 #[test]
+fn native_aarch64_modular_sum_should_carry_a_vector_and_reduce_once_before_the_scalar_tail() {
+    let source = "export unsafe fn sum(a: slice<u32>, n: u32, seed: u32) -> u32 contract { requires n <= a.len; effects read(a); } { let i: u32 = 0; let total: u32 = seed; while i < n { total = total + a[i]; i = i + 1; } return total; }";
+    let (pre, _) = map_state_with_profile(
+        source,
+        native_profile_with_triple(KirConsumer::NativeLibrary, 1, "arm64-apple-darwin25.6.0"),
+    );
+    let candidate = discover_vectorization_candidates(&pre)
+        .candidates
+        .into_iter()
+        .find(|candidate| {
+            candidate.vf == 4
+                && candidate.uf == 1
+                && candidate.reduction.as_ref().is_some_and(|reduction| {
+                    reduction.binary_op == calckernel::MirBinaryOp::Add
+                        && reduction.lane_type == KirLaneType::U32
+                })
+        })
+        .expect("AArch64 modular add reduction candidate");
+    let prepared = prepare_vectorization_trial(&pre, &candidate).expect("sum trial");
+    let function = &prepared.trial.module().functions[0];
+    let body = function
+        .blocks
+        .iter()
+        .find(|block| block.label == "loop_simd_body")
+        .expect("vector body");
+    assert!(
+        body.params.iter().any(|param| matches!(
+            param.type_node,
+            calckernel::KirValueType::FixedVector {
+                lane: KirLaneType::U32,
+                lanes: 4
+            }
+        )),
+        "Native sum must carry the lane accumulators through its vector loop"
+    );
+    assert!(
+        !body.instructions.iter().any(|instruction| matches!(
+            instruction.kind,
+            calckernel::KirInstructionKind::VectorReduce { .. }
+        )),
+        "Native sum must not fold its vector accumulator per chunk"
+    );
+    assert!(
+        check_vectorization_trial_independently(
+            &pre,
+            &prepared.trial,
+            &prepared.plan,
+            &prepared.charge
+        )
+        .is_ok(),
+        "Native persistent accumulation must pass its independently reconstructed proof"
+    );
+}
+
+#[test]
+fn native_aarch64_modular_accumulator_should_reject_partial_sum_and_lagged_aliases() {
+    let cases = [
+        (
+            "export unsafe fn sum(a: slice<u32>, n: u32, seed: u32) -> u32 contract { requires n <= a.len; effects read(a); } { let i: u32 = 0; let total: u32 = seed; while i < n { total = total + total * a[i]; i = i + 1; } return total; }",
+            "vector-reduction-exposes-partial-accumulator",
+        ),
+        (
+            "export unsafe fn lag(a: slice<u32>, n: u32, seed: u32) -> u32 contract { requires n <= a.len; effects read(a); } { let i: u32 = 0; let total: u32 = seed; let previous: u32 = 0; while i < n { previous = total; total = total + a[i]; i = i + 1; } return previous + total; }",
+            "vector-reduction-exposes-partial-accumulator",
+        ),
+        (
+            "export unsafe fn sum(a: slice<u32>, n: u32, seed: u32) -> u32 contract { requires n <= a.len; effects read(a); } { let i: u32 = 0; let total: u32 = seed; let marker: u32 = 0; while i < n { marker = i; total = total + a[i]; i = i + 1; } return total + marker; }",
+            "native-persistent-reduction-has-non-induction-carried-state",
+        ),
+    ];
+    for (source, expected_fallback) in cases {
+        let (pre, _) = map_state(source);
+        let discovery = discover_vectorization_candidates(&pre);
+        assert!(
+            discovery.candidates.is_empty(),
+            "Native persistent accumulation must preserve scalar partial sums"
+        );
+        assert!(
+            discovery
+                .fallbacks
+                .iter()
+                .any(|fallback| fallback.reason == expected_fallback),
+            "Native reduction rejection should be explainable as {expected_fallback}: {:?}",
+            discovery.fallbacks
+        );
+    }
+}
+
+#[test]
+fn native_aarch64_modular_accumulator_checker_should_reject_forged_recurrence_and_tail() {
+    use calckernel::{KirInstructionKind as Kind, KirTerminator};
+
+    let source = "export unsafe fn sum(a: slice<u32>, n: u32, seed: u32) -> u32 contract { requires n <= a.len; effects read(a); } { let i: u32 = 0; let total: u32 = seed; while i < n { total = total + a[i]; i = i + 1; } return total; }";
+    let (pre, _) = map_state(source);
+    let candidate = discover_vectorization_candidates(&pre)
+        .candidates
+        .into_iter()
+        .find(|candidate| {
+            candidate.vf == 4
+                && candidate.uf == 1
+                && candidate
+                    .reduction
+                    .as_ref()
+                    .is_some_and(|reduction| reduction.binary_op == calckernel::MirBinaryOp::Add)
+        })
+        .expect("AArch64 modular add reduction candidate");
+    let prepared = prepare_vectorization_trial(&pre, &candidate).expect("sum trial");
+    for mutation in [
+        "nonzero identity",
+        "wrong recurrence",
+        "wrong seed",
+        "wrong tail",
+        "changed forwarded state",
+    ] {
+        let mut forged = prepared.trial.clone();
+        let function = &mut forged.module_mut().functions[0];
+        match mutation {
+            "nonzero identity" => {
+                let block = function
+                    .blocks
+                    .iter_mut()
+                    .find(|block| block.id == candidate.preheader)
+                    .expect("vector preheader");
+                let zero = block
+                    .instructions
+                    .iter()
+                    .find_map(|instruction| match instruction.kind {
+                        Kind::VectorSplat { scalar, .. } => Some(scalar),
+                        _ => None,
+                    })
+                    .expect("splat input");
+                let instruction = block
+                    .instructions
+                    .iter_mut()
+                    .find(|instruction| {
+                        instruction
+                            .results
+                            .iter()
+                            .any(|result| result.value == zero)
+                    })
+                    .expect("zero definition");
+                let Kind::ConstInt { value } = &mut instruction.kind else {
+                    unreachable!()
+                };
+                *value = "1".to_string();
+            }
+            "wrong recurrence" => {
+                let block = function
+                    .blocks
+                    .iter_mut()
+                    .find(|block| block.label == "loop_simd_body")
+                    .expect("vector body");
+                let fresh = block
+                    .instructions
+                    .iter()
+                    .find_map(|instruction| {
+                        matches!(instruction.kind, Kind::VectorLoad { .. })
+                            .then(|| instruction.results[0].value)
+                    })
+                    .expect("vector load");
+                let KirTerminator::Jump { edge } = &mut block.terminator else {
+                    unreachable!()
+                };
+                *edge.args.last_mut().expect("accumulator backedge") = fresh;
+            }
+            "wrong seed" => {
+                let block = function
+                    .blocks
+                    .iter_mut()
+                    .find(|block| block.label == "loop_simd_finalize")
+                    .expect("vector finalizer");
+                let Kind::Binary { left, right, .. } = &mut block.instructions[1].kind else {
+                    unreachable!()
+                };
+                *left = *right;
+            }
+            "wrong tail" => {
+                let block = function
+                    .blocks
+                    .iter_mut()
+                    .find(|block| block.label == "loop_simd_finalize")
+                    .expect("vector finalizer");
+                let folded = block.instructions[0].results[0].value;
+                let combined = block.instructions[1].results[0].value;
+                let KirTerminator::Jump { edge } = &mut block.terminator else {
+                    unreachable!()
+                };
+                *edge
+                    .args
+                    .iter_mut()
+                    .find(|value| **value == combined)
+                    .expect("combined tail seed") = folded;
+            }
+            "changed forwarded state" => {
+                let block = function
+                    .blocks
+                    .iter_mut()
+                    .find(|block| block.label == "loop_simd_body")
+                    .expect("vector body");
+                let source_header = pre.module().functions[0]
+                    .blocks
+                    .iter()
+                    .find(|block| block.id == candidate.header)
+                    .expect("source header");
+                let seed_index = source_header
+                    .params
+                    .iter()
+                    .position(|param| {
+                        Some(param.value)
+                            == candidate
+                                .reduction
+                                .as_ref()
+                                .map(|reduction| reduction.header_value)
+                    })
+                    .expect("reduction seed index");
+                let bound = source_header
+                    .instructions
+                    .iter()
+                    .find_map(|instruction| match instruction.kind {
+                        Kind::Compare { left, right, .. } if left == candidate.induction => {
+                            Some(right)
+                        }
+                        _ => None,
+                    })
+                    .expect("loop comparison bound");
+                let bound_index = source_header
+                    .params
+                    .iter()
+                    .position(|param| param.value == bound)
+                    .expect("loop bound index");
+                let seed = block.params[seed_index].value;
+                let KirTerminator::Jump { edge } = &mut block.terminator else {
+                    unreachable!()
+                };
+                edge.args[bound_index] = seed;
+            }
+            _ => unreachable!(),
+        }
+        assert!(
+            check_vectorization_trial_independently(
+                &pre,
+                &forged,
+                &prepared.plan,
+                &prepared.charge
+            )
+            .is_err(),
+            "checker accepted {mutation}"
+        );
+    }
+}
+
+#[test]
 fn wasm_modular_accumulator_checker_should_reject_wrong_seed_recurrence_and_tail() {
     use calckernel::{KirInstructionKind as Kind, KirTerminator};
     let source = "export unsafe fn sum(a: slice<i32>, n: u32, seed: i32) -> i32 contract { requires n <= a.len; effects read(a); } { let i: u32 = 0; let total: i32 = seed; while i < n { total = total + a[i]; i = i + 1; } return total; }";

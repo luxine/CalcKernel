@@ -115,6 +115,36 @@ fn is_wasm_affine_plan(plan: &VectorizationPlan) -> bool {
             .any(|predicate| matches!(predicate, crate::VectorPredicate::WasmSliceRange { .. }))
 }
 
+fn checker_uses_persistent_modular_i32_add(
+    profile: &crate::KirTargetProfile,
+    vf: u16,
+    uf: u8,
+    operation: KirProfileOperation,
+    lane: KirLaneType,
+) -> bool {
+    if vf != 4
+        || uf != 1
+        || operation != KirProfileOperation::ReduceAdd
+        || !matches!(lane, KirLaneType::I32 | KirLaneType::U32)
+    {
+        return false;
+    }
+
+    match profile.target_identity() {
+        KirTargetIdentity::WebAssemblySimd128 => {
+            profile.consumer() == crate::KirConsumer::WebAssembly
+                && profile.wasm_features() == Some(crate::KirWasmFeatures::Simd128)
+        }
+        KirTargetIdentity::Native { triple } => {
+            matches!(
+                profile.consumer(),
+                crate::KirConsumer::NativeLibrary | crate::KirConsumer::NativeExecutable
+            ) && (triple.starts_with("aarch64-") || triple.starts_with("arm64-"))
+        }
+        _ => false,
+    }
+}
+
 pub fn check_vectorization_trial_independently(
     pre_state: &KirVerifiedProgramState,
     trial: &KirVerifiedProgramState,
@@ -173,14 +203,20 @@ pub fn check_vectorization_trial_independently(
         .affine
         .as_ref()
         .map_or(0, |affine| affine.shared_broadcasts.len());
-    let persistent_add = pre_state.module().profile.wasm_features()
-        == Some(crate::KirWasmFeatures::Simd128)
-        && candidate.vf == 4
-        && candidate.uf == 1
-        && candidate
-            .reduction
-            .as_ref()
-            .is_some_and(|reduction| reduction.binary_op == MirBinaryOp::Add);
+    let persistent_add = candidate.reduction.as_ref().is_some_and(|reduction| {
+        reduction.binary_op == MirBinaryOp::Add
+            && candidate.operations.iter().any(|operation| {
+                operation.scalar == reduction.instruction
+                    && checker_uses_persistent_modular_i32_add(
+                        &pre_state.module().profile,
+                        candidate.vf,
+                        candidate.uf,
+                        operation.operation,
+                        operation.lane_type,
+                    )
+                    && operation.semantics == KirCostSemantics::Modular
+            })
+    });
     if plan.cost != candidate.predicted_cost {
         return Err(TransactionCheckError::compiler(format!(
             "vector cost is not independently reproducible: plan {:?}, reconstructed {:?}",
@@ -1195,6 +1231,19 @@ fn check_persistent_modular_add(
         .iter()
         .position(|param| param.value == reduction.body_value)
         .ok_or_else(|| malformed("persistent reduction body seed is missing"))?;
+    let induction_index = source_header
+        .params
+        .iter()
+        .position(|param| param.value == candidate.induction)
+        .ok_or_else(|| malformed("persistent reduction induction is missing"))?;
+    if source_header.params.len() != source_body.params.len()
+        || seed_index != body_seed_index
+        || induction_index == seed_index
+    {
+        return Err(malformed(
+            "persistent reduction source parameter mapping is not positional",
+        ));
+    }
     let scalar_type = source_header.params[seed_index].type_node.clone();
     let lane = scalar_type
         .as_scalar()
@@ -1208,6 +1257,22 @@ fn check_persistent_modular_add(
         return Err(malformed(
             "persistent reduction parameter partition is false",
         ));
+    }
+    for (index, (source_header_param, source_body_param)) in source_header
+        .params
+        .iter()
+        .zip(&source_body.params)
+        .enumerate()
+    {
+        if source_header_param.type_node != source_body_param.type_node
+            || header.params[index].type_node != source_header_param.type_node
+            || body.params[index].type_node != source_body_param.type_node
+            || body_edge.args.get(index) != Some(&header.params[index].value)
+        {
+            return Err(malformed(
+                "persistent reduction does not forward every scalar loop state into the vector body",
+            ));
+        }
     }
     let header_acc = header
         .params
@@ -1304,6 +1369,19 @@ fn check_persistent_modular_add(
     let KirTerminator::Jump { edge: backedge } = &body.terminator else {
         return Err(malformed("persistent reduction backedge is missing"));
     };
+    if backedge.target != header.id
+        || backedge.args.len() != header.params.len()
+        || backedge.memory_args.len() != header.memory_params.len()
+        || (0..source_header.params.len()).any(|index| {
+            index != induction_index
+                && index != seed_index
+                && backedge.args[index] != body.params[index].value
+        })
+    {
+        return Err(malformed(
+            "persistent reduction changes a non-induction scalar loop state",
+        ));
+    }
     if left != body_acc.value
         || Some(right) != vector_source
         || update.results.len() != 1
@@ -1769,9 +1847,32 @@ fn reconstruct_vector_source_independently(
     }
 
     let reduction = recognize_reduction(original, header, body, backedge, plan)?;
-    if pre_state.module().profile.wasm_features() == Some(crate::KirWasmFeatures::Simd128)
+    let wasm_simd128 = pre_state.module().config.consumer == crate::KirConsumer::WebAssembly
+        && pre_state.module().profile.wasm_features() == Some(crate::KirWasmFeatures::Simd128);
+    let reduction_lane = reduction.as_ref().and_then(|reduction| {
+        header
+            .params
+            .iter()
+            .find(|param| param.value == reduction.header_value)
+            .and_then(|param| param.type_node.as_scalar())
+            .and_then(lane_from_type)
+    });
+    let eligible_persistent_add = reduction.as_ref().is_some_and(|reduction| {
+        reduction.binary_op == MirBinaryOp::Add
+            && reduction_lane.is_some_and(|lane| {
+                checker_uses_persistent_modular_i32_add(
+                    &pre_state.module().profile,
+                    4,
+                    1,
+                    KirProfileOperation::ReduceAdd,
+                    lane,
+                )
+            })
+    });
+    let persistent_add = eligible_persistent_add && plan.vf == 4 && plan.uf == 1;
+    if (wasm_simd128 || persistent_add)
         && scalar_blocks.as_slice() == [body.id]
-        && !wasm_scalar_loop_state_is_forwarded(
+        && !scalar_loop_state_is_forwarded(
             header,
             body,
             then_edge,
@@ -1780,11 +1881,13 @@ fn reconstruct_vector_source_independently(
             reduction.as_ref(),
         )
     {
-        return Err(malformed(
-            "WASM loop changes unsupported non-induction carried scalar state",
-        ));
+        return Err(malformed(if wasm_simd128 {
+            "WASM loop changes unsupported non-induction carried scalar state"
+        } else {
+            "Native persistent reduction changes unsupported non-induction carried scalar state"
+        }));
     }
-    if pre_state.module().profile.wasm_features() == Some(crate::KirWasmFeatures::Simd128)
+    if (wasm_simd128 || eligible_persistent_add)
         && let Some(reduction) = reduction.as_ref()
     {
         let mut recurrent = BTreeSet::from([reduction.header_value, reduction.body_value]);
@@ -2226,7 +2329,7 @@ fn recognize_reduction(
     }))
 }
 
-fn wasm_scalar_loop_state_is_forwarded(
+fn scalar_loop_state_is_forwarded(
     header: &crate::KirBlock,
     body: &crate::KirBlock,
     header_to_body: &crate::KirEdge,
@@ -2564,10 +2667,13 @@ fn independently_price_vector_plan(
         )?;
     }
     for mapping in &plan.operations {
-        let persistent_add = profile.wasm_features() == Some(crate::KirWasmFeatures::Simd128)
-            && plan.vf == 4
-            && plan.uf == 1
-            && mapping.operation == KirProfileOperation::ReduceAdd;
+        let persistent_add = checker_uses_persistent_modular_i32_add(
+            profile,
+            plan.vf,
+            plan.uf,
+            mapping.operation,
+            mapping.lane_type,
+        ) && mapping.semantics == KirCostSemantics::Modular;
         if persistent_add {
             reduction_setup_cost = checked_independent_cost_add(
                 reduction_setup_cost,
@@ -6552,7 +6658,7 @@ fn checked_single_result(
 
 #[cfg(test)]
 mod wasm_scalar_state_tests {
-    use super::{CheckedVectorReduction, wasm_scalar_loop_state_is_forwarded};
+    use super::{CheckedVectorReduction, scalar_loop_state_is_forwarded};
 
     use crate::{
         BlockId, InstructionId, KirBlock, KirBlockParam, KirEdge, KirTerminator, KirValueType,
@@ -6608,7 +6714,7 @@ mod wasm_scalar_state_tests {
             args: vec![ValueId::from_index(4), ValueId::from_index(3)],
             memory_args: Vec::new(),
         };
-        assert!(wasm_scalar_loop_state_is_forwarded(
+        assert!(scalar_loop_state_is_forwarded(
             &header,
             &body,
             &header_to_body,
@@ -6622,7 +6728,7 @@ mod wasm_scalar_state_tests {
             args: vec![ValueId::from_index(4), ValueId::from_index(5)],
             memory_args: Vec::new(),
         };
-        assert!(!wasm_scalar_loop_state_is_forwarded(
+        assert!(!scalar_loop_state_is_forwarded(
             &header,
             &body,
             &header_to_body,
@@ -6637,7 +6743,7 @@ mod wasm_scalar_state_tests {
             instruction: InstructionId::from_index(0),
             binary_op: MirBinaryOp::Add,
         };
-        assert!(wasm_scalar_loop_state_is_forwarded(
+        assert!(scalar_loop_state_is_forwarded(
             &header,
             &body,
             &header_to_body,

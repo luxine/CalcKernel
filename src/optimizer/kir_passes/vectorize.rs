@@ -237,14 +237,16 @@ pub(crate) fn materialize_vectorization_trial(
         .get(induction_index)
         .ok_or_else(|| "vector candidate entry induction is missing".to_string())?;
     let mut trial = pre_state.clone();
-    let persistent_add = pre_state.module().profile.wasm_features()
-        == Some(crate::KirWasmFeatures::Simd128)
-        && candidate.vf == 4
-        && candidate.uf == 1
-        && candidate.reduction.as_ref().is_some_and(|reduction| {
-            reduction.binary_op == MirBinaryOp::Add
-                && matches!(reduction.lane_type, KirLaneType::I32 | KirLaneType::U32)
-        });
+    let persistent_add = candidate.reduction.as_ref().is_some_and(|reduction| {
+        reduction.binary_op == MirBinaryOp::Add
+            && super::super::vector_plan::uses_persistent_modular_i32_add(
+                &pre_state.module().profile,
+                candidate.vf,
+                candidate.uf,
+                reduction.operation,
+                reduction.lane_type,
+            )
+    });
     let vector_header_id = trial.fresh_block()?;
     let vector_body_id = trial.fresh_block()?;
     let vector_region = trial.fresh_vector_region()?;

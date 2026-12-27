@@ -1121,6 +1121,44 @@ fn vector_loop_simd_modular_reductions_should_survive_into_pre_llvm_ir() {
                 && fallback.reason == "x86-horizontal-reduction-deferred-to-native-loop-vectorizer"
         }));
     } else {
+        let sum = result
+            .artifact
+            .as_ref()
+            .unwrap()
+            .functions
+            .iter()
+            .find(|function| function.name == "sum_u32")
+            .expect("sum function");
+        let header = sum
+            .blocks
+            .iter()
+            .find(|block| block.label == "loop_simd_header")
+            .expect("sum has a vector loop");
+        assert!(
+            header.params.iter().any(|param| matches!(
+                param.type_node,
+                KirValueType::FixedVector {
+                    lane: KirLaneType::U32,
+                    lanes: 4
+                }
+            )),
+            "AArch64 must keep the running sum in four lanes: {kir_text}"
+        );
+        let folds = sum
+            .blocks
+            .iter()
+            .flat_map(|block| {
+                block.instructions.iter().filter_map(|instruction| {
+                    matches!(instruction.kind, KirInstructionKind::VectorReduce { .. })
+                        .then_some(block.label.as_str())
+                })
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(
+            folds,
+            ["loop_simd_finalize"],
+            "fold once outside the vector loop: {kir_text}"
+        );
         assert!(
             kir_text.contains("vector_reduce_modularadd"),
             "missing modular add reduction:\n{kir_text}"

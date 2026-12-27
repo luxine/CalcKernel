@@ -198,11 +198,12 @@ fn custom_native_profile(
         vector2_cost,
         vector4_cost,
         "aarch64-apple-darwin",
+        4,
     )
 }
 
 fn frontier_native_profile() -> KirTargetProfile {
-    custom_native_profile_for_triple(100, 13, 13, "x86_64-unknown-linux-gnu")
+    custom_native_profile_for_triple(100, 13, 13, "x86_64-unknown-linux-gnu", 4)
 }
 
 fn custom_native_profile_for_triple(
@@ -210,6 +211,7 @@ fn custom_native_profile_for_triple(
     vector2_cost: u32,
     vector4_cost: u32,
     triple: &str,
+    maximum_interleave_factor: u8,
 ) -> KirTargetProfile {
     let mut builder = KirTargetProfileBuilder::native(
         KirConsumer::NativeLibrary,
@@ -296,7 +298,7 @@ fn custom_native_profile_for_triple(
             )
             .expect("legal vector cost");
     }
-    builder.set_maximum_interleave_factor(if triple.starts_with("aarch64-") { 2 } else { 4 });
+    builder.set_maximum_interleave_factor(maximum_interleave_factor);
     builder.build().expect("large-cost native profile")
 }
 
@@ -1146,9 +1148,12 @@ fn native_unknown_trip_should_price_sustained_work_without_forcing_vector_width(
         "contract { requires noalias(a, b); effects read(a), write(b); }",
         "b[i] = a[i] + 11",
     );
-    for triple in ["aarch64-unknown-linux-gnu", "x86_64-unknown-linux-gnu"] {
+    for (triple, max_uf) in [
+        ("aarch64-unknown-linux-gnu", 2),
+        ("x86_64-unknown-linux-gnu", 4),
+    ] {
         for (wide_cost, expected_vf) in [(1, 4), (2, 2)] {
-            let profile = custom_native_profile_for_triple(1, 1, wide_cost, triple);
+            let profile = custom_native_profile_for_triple(1, 1, wide_cost, triple, max_uf);
             let state = frontier_state_with_profile(&source, "shift.ck", profile);
             let candidates = discover_vectorization_candidates(&state).candidates;
             let scenarios = unknown_native_scenarios(&candidates);

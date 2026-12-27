@@ -1860,16 +1860,16 @@ fn loop_frontier_cost_basis(
         Some(crate::KirOperationAvailability::Unavailable) => 1,
         _ => return Err("loop frontier epilogue cost is unavailable".to_string()),
     };
-    let persistent_add = profile.wasm_features() == Some(crate::KirWasmFeatures::Simd128)
-        && candidate.vf == 4
-        && candidate.uf == 1
-        && candidate
-            .reduction
-            .as_ref()
-            .is_some_and(|reduction| reduction.operation == crate::KirProfileOperation::ReduceAdd);
-    let vector_only_finalizer = if let Some(reduction) =
-        candidate.reduction.as_ref().filter(|_| persistent_add)
-    {
+    let persistent_add = candidate.reduction.as_ref().filter(|reduction| {
+        super::vector_plan::uses_persistent_modular_i32_add(
+            profile,
+            candidate.vf,
+            candidate.uf,
+            reduction.operation,
+            reduction.lane_type,
+        )
+    });
+    let vector_only_finalizer = if let Some(reduction) = persistent_add {
         u64::from(loop_frontier_profile_cost(
             profile,
             crate::KirCostKey {

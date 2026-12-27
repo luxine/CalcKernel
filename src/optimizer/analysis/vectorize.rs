@@ -567,7 +567,17 @@ fn discover_one(
         return Err("vector-loop-has-multiple-reductions".to_string());
     }
     let reduction = reductions.pop();
-    if state.module().profile.wasm_features() == Some(crate::KirWasmFeatures::Simd128)
+    let native_persistent_add = !wasm_simd128_consumer
+        && reduction.as_ref().is_some_and(|reduction| {
+            super::super::vector_plan::uses_persistent_modular_i32_add(
+                &state.module().profile,
+                4,
+                1,
+                reduction.operation,
+                reduction.lane_type,
+            )
+        });
+    if (wasm_simd128_consumer || native_persistent_add)
         && let Some(reduction) = reduction.as_ref()
     {
         // Neither per-chunk folds nor persistent vector accumulators preserve
@@ -632,6 +642,31 @@ fn discover_one(
                 || matches!(instruction.kind, KirInstructionKind::Store { .. })
             {
                 return Err("vector-reduction-exposes-partial-accumulator".to_string());
+            }
+        }
+        // The persistent loop carries only the induction and the vector sum.
+        // Every other source parameter must be passed through unmodified.
+        if native_persistent_add {
+            if shape.scalar_blocks.as_slice() != [body] {
+                return Err("native-persistent-reduction-requires-one-body-block".to_string());
+            }
+            if header_block.params.len() != body_block.params.len()
+                || header_block
+                    .params
+                    .iter()
+                    .zip(&body_block.params)
+                    .enumerate()
+                    .any(|(index, (header_param, body_param))| {
+                        header_param.type_node != body_param.type_node
+                            || body_edge.args.get(index) != Some(&header_param.value)
+                            || (header_param.value != induction.value
+                                && index != accumulator_index
+                                && latch_edge.args.get(index) != Some(&body_param.value))
+                    })
+            {
+                return Err(
+                    "native-persistent-reduction-has-non-induction-carried-state".to_string(),
+                );
             }
         }
     }
@@ -2215,10 +2250,13 @@ fn candidate_cost_and_threshold(
                 },
             )?),
         )?;
-        let persistent_add = profile.wasm_features() == Some(crate::KirWasmFeatures::Simd128)
-            && vf == 4
-            && uf == 1
-            && operation.operation == KirProfileOperation::ReduceAdd;
+        let persistent_add = super::super::vector_plan::uses_persistent_modular_i32_add(
+            profile,
+            vf,
+            uf,
+            operation.operation,
+            operation.lane_type,
+        );
         if persistent_add {
             // The preheader splat initializes the vector accumulator; the
             // loop-exit fold and scalar seed combine execute once per vector

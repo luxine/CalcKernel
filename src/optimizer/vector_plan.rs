@@ -1,12 +1,48 @@
 use std::collections::BTreeSet;
 
 use crate::{
-    BlockId, FunctionId, InstructionId, KirAlignmentClass, KirCostKey, KirCostSemantics,
-    KirLaneType, KirOperationAvailability, KirProfileOperation, KirTargetProfile, LoopId,
-    MemoryRegionId, ProofId, ValueId,
+    BlockId, FunctionId, InstructionId, KirAlignmentClass, KirConsumer, KirCostKey,
+    KirCostSemantics, KirLaneType, KirOperationAvailability, KirProfileOperation,
+    KirTargetIdentity, KirTargetProfile, KirWasmFeatures, LoopId, MemoryRegionId, ProofId, ValueId,
 };
 
 use super::SpecializationFact;
+
+/// Whether a modular 32-bit add reduction may use the persistent vector
+/// accumulator transformation for this target.
+///
+/// Native lowering is currently limited to AArch64 NEON-width vectors. The
+/// existing WebAssembly SIMD128 path keeps its original eligibility.
+#[must_use]
+pub(crate) fn uses_persistent_modular_i32_add(
+    profile: &KirTargetProfile,
+    vf: u16,
+    uf: u8,
+    operation: KirProfileOperation,
+    lane: KirLaneType,
+) -> bool {
+    if vf != 4
+        || uf != 1
+        || operation != KirProfileOperation::ReduceAdd
+        || !matches!(lane, KirLaneType::I32 | KirLaneType::U32)
+    {
+        return false;
+    }
+
+    match profile.target_identity() {
+        KirTargetIdentity::WebAssemblySimd128 => {
+            profile.consumer() == KirConsumer::WebAssembly
+                && profile.wasm_features() == Some(KirWasmFeatures::Simd128)
+        }
+        KirTargetIdentity::Native { triple } => {
+            matches!(
+                profile.consumer(),
+                KirConsumer::NativeLibrary | KirConsumer::NativeExecutable
+            ) && (triple.starts_with("aarch64-") || triple.starts_with("arm64-"))
+        }
+        _ => false,
+    }
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct KirPreStateIdentity {

@@ -68,6 +68,14 @@ epilogue, cost, growth and proof roots. Existing modular integer reductions and
 pure comparison/selection use the same plan family. Strict floating reductions
 remain unavailable because reassociation would change source rounding.
 
+For eligible unchecked `i32` and `u32` sums, AArch64 Native and WebAssembly
+SIMD128 can carry a four-lane accumulator with interleave factor one. Each
+lane starts at zero. The vector exit folds the lanes and adds the original
+seed once before the scalar tail. A use of an intermediate accumulator, even
+through a second loop-carried value, prevents this transformation. The
+independent checker verifies the initial value, recurrence, exit and tail.
+Native x86-64 continues to delegate these reductions to LLVM.
+
 Trip evidence follows a fixed precedence: exact canonical trip, proven-bounded
 trip from a complete, non-exhausted scalar analysis, profile-estimated trip,
 then unknown.

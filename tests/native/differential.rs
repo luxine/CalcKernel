@@ -578,6 +578,89 @@ fn differential_vector_loop_should_match_o0_for_zero_short_exact_remainder_and_o
     fs::remove_dir_all(root).expect("remove vector differential directory");
 }
 
+#[test]
+fn native_seeded_sums_should_wrap_once_per_input_across_vector_and_scalar_paths() {
+    let dir = super::support::temp::temp_dir("ckc-seeded-sums");
+    fs::create_dir(&dir).expect("create seeded sum directory");
+    let source = dir.join("sums.ck");
+    fs::write(
+        &source,
+        r#"
+export fn unsigned_sum(a: slice<u32>, n: u32, seed: u32) -> u32 {
+  let i: u32 = 0;
+  let sum: u32 = seed;
+  while i < n { sum = sum + a[i]; i = i + 1; }
+  return sum;
+}
+export fn signed_sum(a: slice<i32>, n: u32, seed: i32) -> i32 {
+  let i: u32 = 0;
+  let sum: i32 = seed;
+  while i < n { sum = a[i] + sum; i = i + 1; }
+  return sum;
+}
+"#,
+    )
+    .expect("write seeded sums");
+    let path = dir.join(format!("sums{}", dynamic_suffix()));
+    let built = Command::new(env!("CARGO_BIN_EXE_ckc"))
+        .arg("build")
+        .arg(&source)
+        .args(["--kind", "dynamic", "--cpu", "baseline", "-O3"])
+        .args(["--overflow", "unchecked", "--bounds", "unchecked", "--out"])
+        .arg(&path)
+        .output()
+        .expect("compile seeded sums");
+    assert!(
+        built.status.success(),
+        "{}",
+        String::from_utf8_lossy(&built.stderr)
+    );
+    let library = DynamicLibrary::open(&path);
+    type Sum<T> = unsafe extern "C" fn(*mut T, u32, u32, T) -> T;
+    // SAFETY: The two unchecked exports take a flattened slice, count and seed.
+    let unsigned_sum: Sum<u32> = unsafe { library.symbol("unsigned_sum") };
+    let signed_sum: Sum<i32> = unsafe { library.symbol("signed_sum") };
+    let mut unsigned = std::array::from_fn::<_, 67, _>(|i| {
+        (i as u32).wrapping_mul(0x9e37_79b9).wrapping_add(u32::MAX)
+    });
+    let mut signed = unsigned.map(|value| value as i32);
+    for count in 0..=unsigned.len() {
+        let expected_unsigned = unsigned[..count]
+            .iter()
+            .copied()
+            .fold(u32::MAX, u32::wrapping_add);
+        let expected_signed = signed[..count]
+            .iter()
+            .copied()
+            .fold(i32::MIN, i32::wrapping_add);
+        // SAFETY: Both arrays are live and the prefix is within their bounds.
+        unsafe {
+            assert_eq!(
+                unsigned_sum(
+                    unsigned.as_mut_ptr(),
+                    unsigned.len() as u32,
+                    count as u32,
+                    u32::MAX
+                ),
+                expected_unsigned,
+                "unsigned count={count}"
+            );
+            assert_eq!(
+                signed_sum(
+                    signed.as_mut_ptr(),
+                    signed.len() as u32,
+                    count as u32,
+                    i32::MIN
+                ),
+                expected_signed,
+                "signed count={count}"
+            );
+        }
+    }
+    drop(library);
+    fs::remove_dir_all(dir).expect("remove seeded sum directory");
+}
+
 fn compile_vector_library(
     root: &Path,
     kir_level: KirOptimizationLevel,

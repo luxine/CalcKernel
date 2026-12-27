@@ -56,6 +56,12 @@ lane mapping、memory/broadcast groups、runtime predicates、epilogue、cost、
 和 proof roots。已有 modular integer reduction 与纯 compare/select 使用同一
 plan family。Strict floating reduction 继续不可用，因为重关联会改变 rounding。
 
+对符合条件的 unchecked `i32` 和 `u32` 求和，AArch64 Native 和 WebAssembly SIMD128
+可以在循环中保留四路累加器，交错因子为 1。每路初值为零。退出向量循环时合并各路结果，
+加上一次原始初值，再继续执行标量尾部。若程序读取中间累加结果，包括通过其他循环携带值
+读取上一轮的结果，则不能进行这项变换。独立检查器验证初值、递推关系、出口和标量尾部。
+Native x86-64 仍将此类归约交给 LLVM。
+
 Trip evidence 按固定优先级分类：exact canonical trip、未耗尽的完整 scalar analysis 得到的 proven-bounded
 trip、profile-estimated trip、unknown。Profile 只影响 cost，不建立 bound 或 legality fact。Exact
 candidate 按实际 trip 数、完整 vector group 和 scalar remainder 计价，并受 target 最小 vector-group
