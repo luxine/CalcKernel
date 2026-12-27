@@ -78,6 +78,12 @@ objects and their required notices so it can build every supported artifact,
 but generated user artifacts remain self-contained and gain no new external
 runtime dependency.
 
+The Windows ARM64 CI host selects MSVC v143 (14.44.35207) for the LLVM
+bootstrap step. MSVC 14.52.37025 encounters an internal compiler error when
+building Clang 22.1.8 for this target. The selection applies to fresh builds
+within that step. Restored prefixes still undergo the same manifest and object
+checks. The Linux performance jobs use their existing toolchains.
+
 The Windows ARM64 profile runtime is compiled with
 `/forceInterlockedFunctions-`: its freestanding object must use baseline inline
 atomics, not MSVC's default outlined CRT helpers. Bootstrap checks the compiled

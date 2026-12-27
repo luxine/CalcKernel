@@ -57,6 +57,11 @@ native-toolchain --locked`。
 Distributed compiler archive 内嵌构建全部受支持 artifact 所需的 private generation/dispatch
 runtime object 与 notice；生成的 user artifact 仍保持 self-contained，不增加外部 runtime dependency。
 
+Windows ARM64 的 CI 主机在引导构建 LLVM 时选用 MSVC v143（14.44.35207）。
+MSVC 14.52.37025 为该目标构建 Clang 22.1.8 时会遇到编译器内部错误。
+此选择只对该步骤中新构建的工具链生效。从缓存恢复的工具链仍须通过原有的清单和
+对象校验。Linux 性能作业继续使用各自原有的工具链。
+
 Windows ARM64 profile runtime 使用 `/forceInterlockedFunctions-` 编译，使 freestanding
 object 保留 baseline inline atomic，而不依赖 MSVC 默认生成的 CRT outline helper。
 Bootstrap 在接受 prefix 前检查已编译 object 的 undefined symbol，拒绝任何

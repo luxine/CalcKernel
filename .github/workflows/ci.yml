@@ -150,6 +150,9 @@ jobs:
           toolchain: 1.90.0
       - name: Bootstrap pinned host oracle
         uses: ./.github/actions/bootstrap-ckc-llvm
+        # MSVC 14.52.37025 hits C1001 while compiling Clang for Windows ARM64.
+        env:
+          VCToolsVersion: ${{ matrix.target == 'aarch64-pc-windows-msvc' && '14.44.35207' || env.VCToolsVersion }}
         with:
           target: ${{ matrix.target }}
           profile: oracle

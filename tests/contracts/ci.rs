@@ -230,6 +230,24 @@ fn daily_ci_should_gate_native_integration_and_all_release_hosts() {
 }
 
 #[test]
+fn native_ci_should_scope_the_v143_toolset_to_windows_arm64_bootstrap() {
+    let workflow = read(".github/workflows/ci.yml");
+    let step = workflow
+        .split_once("      - name: Bootstrap pinned host oracle\n")
+        .expect("native host bootstrap")
+        .1
+        .split("\n      - ")
+        .next()
+        .unwrap();
+    assert!(step.contains("uses: ./.github/actions/bootstrap-ckc-llvm"));
+    assert!(step.contains("profile: oracle"));
+    assert!(step.contains(
+        "VCToolsVersion: ${{ matrix.target == 'aarch64-pc-windows-msvc' && '14.44.35207' || env.VCToolsVersion }}"
+    ));
+    assert_eq!(workflow.matches("VCToolsVersion:").count(), 1);
+}
+
+#[test]
 fn native_host_ci_should_preserve_parallel_failures_before_darwin_diagnostics() {
     let workflow = read(".github/workflows/ci.yml");
     let suite = workflow
