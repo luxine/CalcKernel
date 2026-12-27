@@ -201,6 +201,12 @@ vector operations and enforce instruction, lane, feature and encoding legality.
 They do not infer high-level loop safety from workload identities. C and WASM
 `baseline` retain their scalar vector-lowering policy.
 
+At Native O3 the LLVM bridge normally disables additional unrolling of
+prevectorized loops to preserve the selected interleave factor. After scalar
+simplification, LLVM may unroll an innermost loop when ScalarEvolution proves
+one to eight trips and the body has at most 32 instructions. Only the bridge's
+own restriction is lifted. Unknown or larger trip counts keep it.
+
 The generic stencil legality and span checker does not make footprint discovery
 generic: the current stencil source exposure still recognizes a bounded 3x3
 interior after boundary peeling. Likewise, normalization and decision-tree
@@ -217,7 +223,9 @@ analysis work. The budget includes descriptor-root reconstruction, which uses
 an indexed worklist and charges index construction and each visited edge against
 `16 * kir_function_units + 64`, capped at 8192 function units. Native cache keys
 include the cost, proof and complete deterministic budget identities, so older
-optimization evidence cannot be reused under changed rules. KIR v3, public CLI,
+optimization evidence cannot be reused under changed rules. The Native code
+generation key also distinguishes the sustained-trip window, AArch64 modular
+accumulator and small-loop scheduling policies. KIR v3, public CLI,
 source syntax and Native/WASM ABI remain unchanged.
 
 Affine analysis bounds work by KIR size, caps coefficient terms, and stops

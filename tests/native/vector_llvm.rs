@@ -23,6 +23,15 @@ contract { requires noalias(a, b); effects read(a), write(b); }
 }
 "#;
 
+const FIXED_TRIP_LOOP_SIMD_SOURCE: &str = r#"
+export unsafe fn map_fixed16(a: slice<u32>, b: slice<u32>) -> void
+contract { requires noalias(a, b); effects read(a), write(b); }
+{
+  let i: u32 = 0;
+  while i < 16 { b[i] = a[i] + 7; i = i + 1; }
+}
+"#;
+
 const VERSIONED_LOOP_SIMD_SOURCE: &str = r#"
 export fn map_unknown(a: slice<u32>, b: slice<u32>, n: u32) -> void {
   let i: u32 = 0;
@@ -460,6 +469,44 @@ fn has_aarch64_packed_i32_add(disassembly: &str) -> bool {
     })
 }
 
+fn llvm_ir_has_backward_branch(ir: &str) -> bool {
+    let mut labels = std::collections::BTreeMap::new();
+    let mut branch_lines = Vec::new();
+    let mut current_label = None;
+    for (position, line) in ir.lines().enumerate() {
+        let trimmed = line.trim();
+        if let Some((label, _)) = trimmed.split_once(':')
+            && !label.is_empty()
+            && !label.contains(' ')
+        {
+            current_label = Some(label.to_string());
+            labels.insert(label.to_string(), position);
+        }
+        if trimmed.starts_with("br ") {
+            branch_lines.push((position, current_label.clone(), trimmed.to_string()));
+        }
+    }
+    branch_lines.into_iter().any(|(_, source, branch)| {
+        let Some(source) = source else {
+            return false;
+        };
+        let Some(source_position) = labels.get(&source) else {
+            return false;
+        };
+        branch.split("label %").skip(1).any(|destination| {
+            let label = destination
+                .chars()
+                .take_while(|character| {
+                    character.is_ascii_alphanumeric() || matches!(character, '_' | '.' | '-' | '$')
+                })
+                .collect::<String>();
+            labels
+                .get(&label)
+                .is_some_and(|destination_position| destination_position <= source_position)
+        })
+    })
+}
+
 fn aarch64_vector_register(operand: &str) -> bool {
     let Some(number) = operand.strip_prefix('v') else {
         return false;
@@ -730,6 +777,14 @@ fn vector_loop_simd_should_survive_kir_llvm_and_object_code_on_the_pinned_host()
         optimized_ir.contains("llvm.loop.unroll.disable"),
         "prevectorized KIR loop must retain its selected UF:\n{optimized_ir}"
     );
+    assert!(
+        !optimized_ir.contains("ckc.prevectorized.loop"),
+        "private prevectorized-loop marker must be removed before object generation:\n{optimized_ir}"
+    );
+    assert!(
+        llvm_ir_has_backward_branch(&optimized_ir),
+        "an unknown-trip prevectorized loop must retain its dynamic loop backedge:\n{optimized_ir}"
+    );
     let object = target.emit_object(optimized).expect("emit vector object");
     let root = std::env::temp_dir().join(format!("ckc-vector-object-{}", std::process::id()));
     let _ = fs::remove_dir_all(&root);
@@ -760,6 +815,75 @@ fn vector_loop_simd_should_survive_kir_llvm_and_object_code_on_the_pinned_host()
         "no host SIMD instruction matching the required object contract for {selected_plan}:\n{disassembly}"
     );
     fs::remove_dir_all(root).expect("remove vector object directory");
+}
+
+#[test]
+fn vector_loop_simd_should_unroll_a_proven_small_fixed_trip_count() {
+    for (trip_count, expect_full_unroll) in [(16, true), (4000, false)] {
+        let target = NativeTarget::host_with_cpu(NativeCpu::Baseline).expect("baseline target");
+        let profile = target
+            .kir_profile(KirConsumer::NativeLibrary)
+            .expect("queried target profile");
+        let source = FIXED_TRIP_LOOP_SIMD_SOURCE.replace("< 16", &format!("< {trip_count}"));
+        let checked = check(&SourceFile::new("fixed-trip-loop-simd.ck", &source));
+        assert_eq!(checked.diagnostics, [], "trip count {trip_count}");
+        let mir = lower_to_mir(&checked.checked_program).expect("fixed-trip loop SIMD MIR");
+        let kir = build_kir_module_with_profile(
+            &mir,
+            KirBuildConfig {
+                consumer: KirConsumer::NativeLibrary,
+                overflow_mode: KirOverflowMode::Unchecked,
+                bounds_mode: KirBoundsMode::Unchecked,
+                sanitizer_mode: KirSanitizerMode::Disabled,
+            },
+            profile,
+        )
+        .expect("fixed-trip loop SIMD KIR");
+        let contracts = import_contract_facts(&kir, &checked.checked_program, 0)
+            .expect("fixed-trip loop SIMD contracts");
+        let result = run_kir_pass_pipeline(kir, KirOptimizationLevel::O3, Some(&contracts));
+        assert!(
+            result.errors.is_empty(),
+            "trip count {trip_count}: {:?}",
+            result.errors
+        );
+        assert_eq!(
+            result.stats.vectorized_loops, 1,
+            "fixed-trip source must use the verified KIR SIMD lowering"
+        );
+        let context = NativeContext::new().expect("context");
+        let verified =
+            lower_native_kir_module(&context, &target, &result, &EmitLlvmOptions::default())
+                .expect("lower fixed-trip vector loop")
+                .verify()
+                .expect("verify fixed-trip vector loop");
+        let pre_llvm = verified.to_ir_string().expect("pre-optimization LLVM IR");
+        assert!(
+            pre_llvm.contains("load <") && pre_llvm.contains("store <"),
+            "trip count {trip_count}: the test needs an already-vectorized memory loop:\n{pre_llvm}"
+        );
+        let optimized_ir = verified
+            .audit()
+            .expect("audit fixed-trip vector facts")
+            .optimize(&target, NativeOptimizationLevel::O3)
+            .expect("optimize fixed-trip vector loop")
+            .to_ir_string()
+            .expect("print optimized fixed-trip vector loop");
+        assert_eq!(
+            optimized_ir.contains("llvm.loop.unroll.disable"),
+            !expect_full_unroll,
+            "trip count {trip_count}: full unroll eligibility must follow the proven small-trip budget:\n{optimized_ir}"
+        );
+        assert!(
+            !optimized_ir.contains("ckc.prevectorized.loop"),
+            "private prevectorized-loop marker must be removed before object generation:\n{optimized_ir}"
+        );
+        assert_eq!(
+            llvm_ir_has_backward_branch(&optimized_ir),
+            !expect_full_unroll,
+            "trip count {trip_count}: LLVM loop control flow must match its unroll budget:\n{optimized_ir}"
+        );
+    }
 }
 
 #[test]

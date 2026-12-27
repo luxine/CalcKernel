@@ -158,6 +158,10 @@ source exposure 仍是在 boundary peeling 后识别有界的 3x3 interior。Nor
 也由各自有界的 source/CFG exposure 启动；tree checker 不是通用 scalar-select 或 if-conversion
 facility。
 
+Native O3 的 LLVM 桥接层通常会禁止已向量化循环再次展开，以保留选定的交错因子。
+标量化简之后，如果 ScalarEvolution 证明最内层循环执行 1 到 8 次且循环体不超过 32 条指令，
+桥接层就解除自己设置的限制，由 LLVM 决定是否展开。循环次数未知或较大时保留原限制。
+
 ## Identity、budgets 与限制
 
 已发布的 0.15.2 compiler 使用 vector cost/proof/budget identity 1/1/1；
@@ -166,7 +170,8 @@ facility。
 identity 描述 legality evidence，budget identity 描述有界 analysis work。Budget 包含 descriptor-root
 reconstruction；它使用 indexed worklist，并将建索引与每条已访问 edge 的工作计入
 `16 * kir_function_units + 64`，最多按 8192 个 function unit 计。Native cache key 包含 cost、proof 和
-完整的确定性 budget identity，因此变更规则后不能复用旧优化 evidence。KIR v3、公共 CLI、源语法和
+完整的确定性 budget identity，因此变更规则后不能复用旧优化 evidence。Native 代码生成的缓存键还区分
+持续执行区间、AArch64 模加累加器和小循环调度策略。KIR v3、公共 CLI、源语法和
 Native/WASM ABI 保持原有契约。
 
 Affine analysis 按 KIR size 限制 work，限制 coefficient term 数量，dependence

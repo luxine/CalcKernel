@@ -52,6 +52,7 @@
 #include <llvm/Analysis/LoopAnalysisManager.h>
 #include <llvm/Analysis/LoopInfo.h>
 #include <llvm/Analysis/ModuleSummaryAnalysis.h>
+#include <llvm/Analysis/ScalarEvolution.h>
 #include <llvm/Analysis/TargetLibraryInfo.h>
 #include <llvm/Analysis/TargetTransformInfo.h>
 #include <llvm/Object/ObjectFile.h>
@@ -73,6 +74,7 @@
 #include <llvm/Support/raw_ostream.h>
 #include <llvm/Support/SHA256.h>
 #include <llvm/Target/TargetMachine.h>
+#include <llvm/Transforms/Scalar/LoopPassManager.h>
 #include <llvm/Transforms/Utils/Cloning.h>
 #include <llvm/Transforms/Utils/ModuleUtils.h>
 #include <llvm/Transforms/Utils/PromoteMemToReg.h>
@@ -1872,6 +1874,11 @@ constexpr uint32_t CKC_X86_V4_I32_INTERLEAVE = 1;
 constexpr uint32_t CKC_X86_V4_COMPUTE_MIN_F64_OPS = 8;
 constexpr uint32_t CKC_AARCH64_SVE_LOOP_INTERLEAVE = 4;
 constexpr llvm::StringLiteral CKC_AARCH64_SVE_TUNE_CPU = "neoverse-n2";
+// Permit LLVM's normal complete-unroll heuristic only for tiny, proven trips.
+constexpr uint32_t CKC_PREVECTORIZED_SMALL_UNROLL_MAX_TRIPS = 8;
+constexpr uint32_t CKC_PREVECTORIZED_SMALL_UNROLL_MAX_BODY_INSTRUCTIONS = 32;
+constexpr llvm::StringLiteral CKC_PREVECTORIZED_LOOP_MARKER =
+    "ckc.prevectorized.loop";
 
 void attach_aarch64_sve_tuning(
     llvm::Module &module, const llvm::TargetMachine &target) {
@@ -2333,7 +2340,10 @@ void attach_prevectorized_loop_unroll_disable(llvm::Module &module) {
             auto *disable = llvm::MDNode::get(
                 context,
                 {llvm::MDString::get(context, "llvm.loop.unroll.disable")});
-            llvm::Metadata *operands[] = {nullptr, disable};
+            auto *marker = llvm::MDNode::get(
+                context, {llvm::MDString::get(context,
+                                              CKC_PREVECTORIZED_LOOP_MARKER)});
+            llvm::Metadata *operands[] = {nullptr, disable, marker};
             auto *loop_id = llvm::MDNode::getDistinct(context, operands);
             loop_id->replaceOperandWith(0, loop_id);
             llvm::SmallVector<llvm::BasicBlock *, 4> latches;
@@ -2349,6 +2359,56 @@ void attach_prevectorized_loop_unroll_disable(llvm::Module &module) {
         }
     }
 }
+
+class AllowSmallPrevectorizedLoopUnrollPass
+    : public llvm::PassInfoMixin<AllowSmallPrevectorizedLoopUnrollPass> {
+public:
+    llvm::PreservedAnalyses run(
+        llvm::Loop &loop, llvm::LoopAnalysisManager &,
+        llvm::LoopStandardAnalysisResults &analyses, llvm::LPMUpdater &) {
+        llvm::MDNode *loop_id = loop.getLoopID();
+        if (!loop_id) {
+            return llvm::PreservedAnalyses::all();
+        }
+        auto *marker = llvm::findOptionMDForLoopID(
+            loop_id, CKC_PREVECTORIZED_LOOP_MARKER);
+        if (!marker) {
+            return llvm::PreservedAnalyses::all();
+        }
+
+        // Entry contracts may become constant trip counts only after the
+        // regular scalar optimizations. Leave the ultimate decision to LLVM.
+        auto *disable = llvm::findOptionMDForLoopID(
+            loop_id, "llvm.loop.unroll.disable");
+        const unsigned trip_count = analyses.SE.getSmallConstantTripCount(&loop);
+        bool allow_full_unroll = disable && loop.getSubLoops().empty() &&
+            trip_count > 0 && trip_count <= CKC_PREVECTORIZED_SMALL_UNROLL_MAX_TRIPS;
+        if (allow_full_unroll) {
+            size_t count = 0;
+            for (const auto *block : loop.blocks()) {
+                count += block->size();
+                if (count > CKC_PREVECTORIZED_SMALL_UNROLL_MAX_BODY_INSTRUCTIONS) {
+                    allow_full_unroll = false;
+                    break;
+                }
+            }
+        }
+        llvm::SmallVector<llvm::Metadata *, 8> operands;
+        operands.push_back(nullptr);
+        for (unsigned index = 1; index < loop_id->getNumOperands(); ++index) {
+            llvm::Metadata *operand = loop_id->getOperand(index);
+            if (operand == marker || (allow_full_unroll && operand == disable)) {
+                continue;
+            }
+            operands.push_back(operand);
+        }
+        auto *updated_id = llvm::MDNode::getDistinct(
+            loop.getHeader()->getContext(), operands);
+        updated_id->replaceOperandWith(0, updated_id);
+        loop.setLoopID(updated_id);
+        return llvm::PreservedAnalyses::all();
+    }
+};
 
 void attach_aarch64_sve_loop_interleave(
     llvm::Module &module, const llvm::TargetMachine &target) {
@@ -2571,6 +2631,7 @@ extern "C" int32_t ckc_llvm_module_optimize(
         default: llvm_unreachable("validated optimization level");
         }
 
+        llvm::PassBuilder passes(target->value.get());
         if (level == llvm::OptimizationLevel::O3) {
             attach_aarch64_sve_tuning(*module->value, *target->value);
             attach_prevectorized_loop_unroll_disable(*module->value);
@@ -2583,13 +2644,18 @@ extern "C" int32_t ckc_llvm_module_optimize(
                                                      *target->value);
             attach_x86_constant_call_map_schedule(*module->value,
                                                   *target->value);
+            // Fixed-trip plans can be profitable to expand while dynamic
+            // prevectorized loops keep the selected KIR interleave factor.
+            passes.registerLateLoopOptimizationsEPCallback(
+                [](llvm::LoopPassManager &manager, llvm::OptimizationLevel) {
+                    manager.addPass(AllowSmallPrevectorizedLoopUnrollPass());
+                });
         }
 
         llvm::LoopAnalysisManager loop_analyses;
         llvm::FunctionAnalysisManager function_analyses;
         llvm::CGSCCAnalysisManager cgscc_analyses;
         llvm::ModuleAnalysisManager module_analyses;
-        llvm::PassBuilder passes(target->value.get());
         passes.registerModuleAnalyses(module_analyses);
         passes.registerCGSCCAnalyses(cgscc_analyses);
         passes.registerFunctionAnalyses(function_analyses);
