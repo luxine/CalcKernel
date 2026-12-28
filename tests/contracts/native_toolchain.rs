@@ -1465,7 +1465,7 @@ fn native_object_caches_should_track_vector_cast_and_checked_add_schedules() {
             .expect("Native code generation contract");
         for identity in [
             "x86-u32-f64-high-word-v1",
-            "aarch64-darwin-checked-add-schedule-v1",
+            "aarch64-darwin-checked-add-schedule-v2",
         ] {
             assert!(contract.contains(identity), "{kind} must track {identity}");
         }

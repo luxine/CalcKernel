@@ -150,6 +150,7 @@ struct CkcLlvmTarget {
     std::unique_ptr<llvm::TargetMachine> value;
     std::string cpu;
     std::string features;
+    bool native_cpu_requested = false;
     std::unique_ptr<llvm::LLVMContext> profile_context;
     std::unique_ptr<llvm::Module> profile_module;
     llvm::Function *profile_function = nullptr;
@@ -871,7 +872,7 @@ llvm::StringRef borrowed_string(CkcLlvmBytes bytes) {
 }
 
 int32_t finish_target_machine(llvm::orc::JITTargetMachineBuilder &builder,
-                              CkcLlvmTarget **out,
+                              bool native_cpu_requested, CkcLlvmTarget **out,
                               CkcLlvmError *error) {
     builder.setRelocationModel(llvm::Reloc::PIC_);
     // The ORC builder may default to Large on x86-64. CK keeps every JIT
@@ -886,6 +887,7 @@ int32_t finish_target_machine(llvm::orc::JITTargetMachineBuilder &builder,
     }
     auto target = std::make_unique<CkcLlvmTarget>();
     target->value = std::move(*target_machine);
+    target->native_cpu_requested = native_cpu_requested;
     target->cpu = target->value->getTargetCPU().str();
     target->features = target->value->getTargetFeatureString().str();
     target->profile_context = std::make_unique<llvm::LLVMContext>();
@@ -1690,7 +1692,8 @@ extern "C" int32_t ckc_llvm_target_create_host(uint32_t cpu_policy,
         } else if (cpu_policy != CKC_LLVM_CPU_NATIVE) {
             return invalid(error, "unknown LLVM CPU policy");
         }
-        return finish_target_machine(*builder, out, error);
+        return finish_target_machine(*builder, cpu_policy == CKC_LLVM_CPU_NATIVE,
+                                     out, error);
     } catch (const std::exception &exception) {
         return set_error(error, CKC_LLVM_INTERNAL_ERROR, exception.what());
     } catch (...) {
@@ -1736,7 +1739,8 @@ extern "C" int32_t ckc_llvm_target_create_explicit(
         llvm::orc::JITTargetMachineBuilder builder(std::move(requested));
         builder.setCPU(cpu);
         builder.setFeatures(features);
-        return finish_target_machine(builder, out, error);
+        return finish_target_machine(builder, /*native_cpu_requested=*/false,
+                                     out, error);
     } catch (const std::exception &exception) {
         return set_error(error, CKC_LLVM_INTERNAL_ERROR, exception.what());
     } catch (...) {
@@ -2862,8 +2866,12 @@ extern "C" int32_t ckc_llvm_module_optimize(
 
         if (level == llvm::OptimizationLevel::O3) {
             use_x86_64_baseline_ui_to_fp_spread(*module->value, *target);
-            attach_aarch64_darwin_checked_uadd_tuning(*module->value,
-                                                      *target->value);
+            // Host detection can also return generic with no features. Only
+            // apply the baseline schedule when native CPU selection was off.
+            if (!target->native_cpu_requested) {
+                attach_aarch64_darwin_checked_uadd_tuning(*module->value,
+                                                          *target->value);
+            }
         }
 
         std::string message;

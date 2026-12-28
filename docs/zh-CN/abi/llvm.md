@@ -84,6 +84,7 @@ Generic AArch64 SVE/SVE2 member 只为 scheduling 使用固定 `neoverse-n2` LLV
 在 macOS ARM64 上，如果函数只有一个标量循环，且该循环写出经过溢出检查的 32 位
 无符号加法结果，Native O3 基线目标可以在默认 O3 优化结束后使用 LLVM 的
 `apple-m1` 调度模型。目标 CPU 保持为 `generic`，可选特性集仍为空。
+选择宿主 CPU 时，即使 LLVM 检测到的 CPU 为 `generic` 且特性集为空，也跳过这一调度。
 遇到溢出时，循环在写入失败元素之前结束，此前成功写入的结果仍然可见。
 显式 x86-64-v4 member 可为 scalar wrapping `i32` memory-map loop 请求十六路 LLVM
 vectorization。该规则排除 call、checked overflow、volatile/atomic memory、已有 vector 与

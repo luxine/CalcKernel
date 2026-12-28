@@ -112,8 +112,9 @@ On macOS ARM64, the baseline Native O3 pipeline can use LLVM's `apple-m1`
 scheduling model for functions with a single scalar loop that stores the
 result of a checked 32-bit unsigned addition. This tuning runs after the
 default O3 pipeline. The target CPU stays `generic` and the optional feature
-set stays empty. An overflow still stops the loop before it writes the
-failing element. Earlier successful writes remain visible.
+set stays empty. Selecting the native CPU skips this tuning even when LLVM
+reports a generic host with no features. An overflow still stops the loop
+before it writes the failing element. Earlier successful writes remain visible.
 Explicit x86-64-v4 members may request sixteen-lane LLVM vectorization for
 scalar wrapping `i32` memory-map loops. The rule excludes calls, checked overflow,
 volatile/atomic memory, existing vectors, and existing loop schedules; LLVM still
